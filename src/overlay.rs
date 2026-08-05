@@ -1,0 +1,259 @@
+//! The staged-edit overlay: what the user has typed, held apart from the entity.
+
+use std::collections::HashMap;
+
+use ankurah::proto::EntityId;
+
+/// Names one field within a form.
+///
+/// Ankurah model field names are compile-time constants — the derive macro emits
+/// them as string literals, and the property metadata proposed in ankurah#289
+/// would too — so a `&'static str` names every field a form can bind.
+pub type FieldKey = &'static str;
+
+/// The user's uncommitted keystrokes.
+///
+/// This exists so a form can show what the user typed without writing it to the
+/// entity first. That is the whole reason a Leptos form need not open and commit
+/// a transaction per keystroke: the keystroke lands here, and the entity is
+/// written once, on save.
+///
+/// A field has an entry here only while what the user typed differs from what
+/// the entity reports. The moment the entity catches up — the save landed, or a
+/// remote writer typed the same text — [`reconcile`](Overlay::reconcile) drops
+/// the entry and that field goes back to displaying the entity live. Fields the
+/// user never touched have no entry at all, so they always display live.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Overlay {
+    /// The entity the staged text was typed into. Keystrokes meant for one
+    /// entity must not leak onto another when the form is pointed elsewhere.
+    entity: Option<EntityId>,
+    staged: HashMap<FieldKey, String>,
+}
+
+impl Overlay {
+    /// An overlay holding nothing, bound to no entity yet.
+    pub fn new() -> Self { Self::default() }
+
+    /// The entity the staged text was typed into, if anything has been staged.
+    pub fn entity(&self) -> Option<EntityId> { self.entity }
+
+    /// Whether the user has typed anything at all.
+    ///
+    /// Emptiness is not the same as cleanliness: an entry can survive here after
+    /// the entity catches up with it, until the next `reconcile`. Ask
+    /// [`is_dirty`](Overlay::is_dirty) whether a field actually differs.
+    pub fn is_empty(&self) -> bool { self.staged.is_empty() }
+
+    /// The keys the user has typed into, in no particular order.
+    ///
+    /// Callers that need a stable order (a save, say) should walk their own
+    /// registered field list instead and ask about each key.
+    pub fn keys(&self) -> impl Iterator<Item = FieldKey> + '_ { self.staged.keys().copied() }
+
+    /// What the user typed into this field, if anything.
+    pub fn staged(&self, key: FieldKey) -> Option<&str> { self.staged.get(key).map(String::as_str) }
+
+    /// What the field should show: what the user typed if they typed anything,
+    /// otherwise whatever the entity currently says.
+    pub fn displayed(&self, key: FieldKey, live: &str) -> String {
+        match self.staged.get(key) {
+            Some(typed) => typed.clone(),
+            None => live.to_owned(),
+        }
+    }
+
+    /// Whether this field would be written on save: the user typed into it, and
+    /// what they typed still differs from what the entity says.
+    ///
+    /// The comparison is made fresh rather than trusted from the last
+    /// `reconcile`, because the entity can change between a remote update
+    /// arriving and the form reacting to it.
+    pub fn is_dirty(&self, key: FieldKey, live: &str) -> bool { matches!(self.staged.get(key), Some(typed) if typed != live) }
+
+    /// Record a keystroke.
+    ///
+    /// Typing a field back to what the entity already says removes the entry
+    /// rather than storing a matching one, so the field resumes tracking the
+    /// entity live and stops counting as dirty.
+    pub fn stage(&mut self, key: FieldKey, typed: impl Into<String>, live: &str) {
+        let typed = typed.into();
+        if typed == live {
+            self.staged.remove(key);
+        } else {
+            self.staged.insert(key, typed);
+        }
+    }
+
+    /// Drop the entries the entity has caught up with.
+    ///
+    /// Call this when the entity changes. A field whose live value now equals
+    /// what the user typed no longer needs an overlay entry to display
+    /// correctly, and keeping one would make the field ignore the *next* remote
+    /// update — the user's stale text would win over a value they already agree
+    /// with. Returns whether anything was dropped.
+    pub fn reconcile(&mut self, live: impl Fn(FieldKey) -> String) -> bool {
+        let before = self.staged.len();
+        self.staged.retain(|key, typed| *typed != live(key));
+        self.staged.len() != before
+    }
+
+    /// Point the overlay at an entity, discarding text typed into a different one.
+    ///
+    /// Returns whether anything was discarded. Re-pointing at the same entity
+    /// leaves the staged text alone.
+    pub fn rebase(&mut self, entity: EntityId) -> bool {
+        if self.entity == Some(entity) {
+            return false;
+        }
+        self.entity = Some(entity);
+        let had = !self.staged.is_empty();
+        self.staged.clear();
+        had
+    }
+
+    /// Discard every keystroke, staying pointed at the same entity.
+    pub fn clear(&mut self) { self.staged.clear(); }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A stand-in for the entity's live values.
+    fn live(pairs: &'static [(FieldKey, &'static str)]) -> impl Fn(FieldKey) -> String {
+        move |key| pairs.iter().find(|(k, _)| *k == key).map(|(_, v)| (*v).to_owned()).unwrap_or_default()
+    }
+
+    #[test]
+    fn untouched_field_displays_the_entity() {
+        let overlay = Overlay::new();
+        assert_eq!(overlay.displayed("name", "Ada"), "Ada");
+        assert!(!overlay.is_dirty("name", "Ada"));
+    }
+
+    #[test]
+    fn typing_overrides_the_entity_and_marks_the_field_dirty() {
+        let mut overlay = Overlay::new();
+        overlay.stage("name", "Grace", "Ada");
+        assert_eq!(overlay.displayed("name", "Ada"), "Grace");
+        assert!(overlay.is_dirty("name", "Ada"));
+    }
+
+    #[test]
+    fn typing_a_field_back_to_the_entity_value_drops_the_entry() {
+        let mut overlay = Overlay::new();
+        overlay.stage("name", "Grace", "Ada");
+        overlay.stage("name", "Ada", "Ada");
+        assert_eq!(overlay.staged("name"), None);
+        assert!(!overlay.is_dirty("name", "Ada"));
+        assert!(overlay.is_empty());
+    }
+
+    #[test]
+    fn a_field_with_no_entry_follows_remote_updates() {
+        let mut overlay = Overlay::new();
+        overlay.stage("name", "Grace", "Ada");
+        // `topic` was never typed into, so it displays whatever arrives.
+        assert_eq!(overlay.displayed("topic", "old"), "old");
+        assert_eq!(overlay.displayed("topic", "new"), "new");
+        assert!(!overlay.is_dirty("topic", "new"));
+    }
+
+    #[test]
+    fn a_field_with_an_entry_ignores_remote_updates_until_they_agree() {
+        let mut overlay = Overlay::new();
+        overlay.stage("name", "Grace", "Ada");
+        // A remote writer set something else: the user's text still wins.
+        assert_eq!(overlay.displayed("name", "Alan"), "Grace");
+        assert!(overlay.is_dirty("name", "Alan"));
+    }
+
+    #[test]
+    fn dirtiness_is_recomputed_against_the_current_entity_value() {
+        let mut overlay = Overlay::new();
+        overlay.stage("name", "Grace", "Ada");
+        // The remote caught up but `reconcile` has not run yet; the field must
+        // already read as clean, because dirtiness is compared fresh.
+        assert!(!overlay.is_dirty("name", "Grace"));
+        assert_eq!(overlay.staged("name"), Some("Grace"));
+    }
+
+    #[test]
+    fn reconcile_drops_entries_the_entity_caught_up_with() {
+        let mut overlay = Overlay::new();
+        overlay.stage("name", "Grace", "Ada");
+        overlay.stage("topic", "hashing", "sorting");
+
+        let dropped = overlay.reconcile(live(&[("name", "Grace"), ("topic", "sorting")]));
+
+        assert!(dropped);
+        assert_eq!(overlay.staged("name"), None, "the entity caught up with `name`");
+        assert_eq!(overlay.staged("topic"), Some("hashing"), "`topic` still differs");
+    }
+
+    #[test]
+    fn reconcile_reports_no_change_when_nothing_caught_up() {
+        let mut overlay = Overlay::new();
+        overlay.stage("name", "Grace", "Ada");
+        assert!(!overlay.reconcile(live(&[("name", "Alan")])));
+        assert_eq!(overlay.staged("name"), Some("Grace"));
+    }
+
+    #[test]
+    fn a_reconciled_field_resumes_tracking_the_entity() {
+        let mut overlay = Overlay::new();
+        overlay.stage("name", "Grace", "Ada");
+        overlay.reconcile(live(&[("name", "Grace")]));
+        // The next remote update now shows through, rather than losing to the
+        // user's stale text.
+        assert_eq!(overlay.displayed("name", "Alan"), "Alan");
+        assert!(!overlay.is_dirty("name", "Alan"));
+    }
+
+    #[test]
+    fn rebasing_onto_another_entity_discards_staged_text() {
+        let (first, second) = (EntityId::new(), EntityId::new());
+        let mut overlay = Overlay::new();
+
+        assert!(!overlay.rebase(first), "nothing staged yet, so nothing discarded");
+        overlay.stage("name", "Grace", "Ada");
+
+        assert!(overlay.rebase(second));
+        assert!(overlay.is_empty());
+        assert_eq!(overlay.entity(), Some(second));
+    }
+
+    #[test]
+    fn rebasing_onto_the_same_entity_keeps_staged_text() {
+        let entity = EntityId::new();
+        let mut overlay = Overlay::new();
+        overlay.rebase(entity);
+        overlay.stage("name", "Grace", "Ada");
+
+        assert!(!overlay.rebase(entity));
+        assert_eq!(overlay.staged("name"), Some("Grace"));
+    }
+
+    #[test]
+    fn clearing_keeps_the_entity_binding() {
+        let entity = EntityId::new();
+        let mut overlay = Overlay::new();
+        overlay.rebase(entity);
+        overlay.stage("name", "Grace", "Ada");
+
+        overlay.clear();
+
+        assert!(overlay.is_empty());
+        assert_eq!(overlay.entity(), Some(entity), "still pointed at the same entity");
+    }
+
+    #[test]
+    fn empty_text_is_a_staged_value_like_any_other() {
+        let mut overlay = Overlay::new();
+        overlay.stage("topic", "", "sorting");
+        assert_eq!(overlay.staged("topic"), Some(""));
+        assert!(overlay.is_dirty("topic", "sorting"), "clearing a field is an edit");
+        assert_eq!(overlay.displayed("topic", "sorting"), "");
+    }
+}

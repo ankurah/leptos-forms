@@ -1,0 +1,395 @@
+//! Everything a form remembers, with no Leptos and no ankurah I/O in it.
+//!
+//! This is the whole staged-edit machine: what the user typed, whether the form
+//! is editing, and how the last save went. It is kept apart from the Leptos
+//! handle in `form.rs` so the rules can be exercised in a plain unit test —
+//! there is no signal to own, no reactive runtime to start, and no browser.
+
+use ankurah::proto::EntityId;
+
+use crate::error::SaveError;
+use crate::mode::{FormMode, ModeState};
+use crate::overlay::{FieldKey, Overlay};
+
+/// The form's memory: staged text, edit mode, and the last save's outcome.
+///
+/// The three move together, which is why they live in one type. Leaving edit
+/// mode discards staged text; typing dismisses a stale error; pointing the form
+/// at a different entity discards both.
+#[derive(Debug, Clone, Default)]
+pub struct FormState {
+    overlay: Overlay,
+    mode: ModeState,
+    error: Option<SaveError>,
+    saving: bool,
+}
+
+impl FormState {
+    /// A form in `mode`, holding nothing.
+    pub fn new(mode: FormMode) -> Self { Self { overlay: Overlay::new(), mode: ModeState::new(mode), error: None, saving: false } }
+
+    // -- what the form is doing ------------------------------------------------
+
+    /// The mode this form was built in.
+    pub fn mode(&self) -> FormMode { self.mode.mode() }
+
+    /// Whether the form is editing right now.
+    pub fn editing(&self) -> bool { self.mode.editing() }
+
+    /// Whether an edit gesture could still do something.
+    pub fn can_start_editing(&self) -> bool { self.mode.can_start() }
+
+    /// Whether a save is in flight. A second one must not be started.
+    pub fn saving(&self) -> bool { self.saving }
+
+    /// How the last save failed, if it did.
+    pub fn error(&self) -> Option<&SaveError> { self.error.as_ref() }
+
+    /// Whether the last failure was attributed to this field.
+    pub fn field_failed(&self, key: FieldKey) -> bool { self.error.as_ref().and_then(SaveError::field) == Some(key) }
+
+    // -- what a field shows ----------------------------------------------------
+
+    /// What this field should display, given what the entity currently says.
+    pub fn displayed(&self, key: FieldKey, live: &str) -> String { self.overlay.displayed(key, live) }
+
+    /// Whether this field would be written on save.
+    pub fn is_dirty(&self, key: FieldKey, live: &str) -> bool { self.overlay.is_dirty(key, live) }
+
+    /// What the user typed into this field, if they typed anything and it still
+    /// differs from the entity. This is exactly what a save writes.
+    pub fn pending(&self, key: FieldKey, live: &str) -> Option<&str> { self.overlay.staged(key).filter(|typed| *typed != live) }
+
+    // -- what the user does ----------------------------------------------------
+
+    /// Ask to edit. Returns whether the form actually entered edit mode.
+    pub fn start_editing(&mut self) -> bool { self.mode.start() }
+
+    /// Leave edit mode, discarding what the user typed.
+    ///
+    /// Returns whether the form actually left. A form that was not editing —
+    /// read-only, or always-editing — keeps whatever it had, because there is no
+    /// transition for the discard to belong to.
+    pub fn stop_editing(&mut self) -> bool {
+        if !self.mode.stop() {
+            return false;
+        }
+        self.overlay.clear();
+        self.error = None;
+        true
+    }
+
+    /// Record a keystroke, and dismiss any error it might have fixed.
+    ///
+    /// An error left on screen while the user retypes the field it blamed reads
+    /// as a live complaint about text they just changed.
+    ///
+    /// A form that is not editing refuses the keystroke. React-forms relies on
+    /// the `disabled` attribute for this and has no guard underneath; here the
+    /// rule is in the state, so a hand-written control that forgets to check
+    /// [`editing`](Self::editing) cannot quietly accumulate staged text in a
+    /// read-only form and then offer to save it.
+    pub fn stage(&mut self, key: FieldKey, typed: impl Into<String>, live: &str) {
+        if !self.editing() {
+            return;
+        }
+        self.overlay.stage(key, typed, live);
+        self.error = None;
+    }
+
+    /// Dismiss the error without changing anything else.
+    pub fn clear_error(&mut self) { self.error = None; }
+
+    // -- what the entity does --------------------------------------------------
+
+    /// Point the form at an entity, discarding text typed into a different one.
+    ///
+    /// Returns whether anything was discarded.
+    pub fn rebase(&mut self, entity: EntityId) -> bool {
+        if !self.overlay.rebase(entity) {
+            return false;
+        }
+        self.error = None;
+        true
+    }
+
+    /// Drop staged text the entity has caught up with.
+    ///
+    /// Call this when the entity changes, passing the live value of every bound
+    /// field. Returns whether anything was dropped. Without it a field the
+    /// remote agreed with would keep its stale entry and win over the *next*
+    /// remote update.
+    pub fn reconcile(&mut self, live: &[(FieldKey, String)]) -> bool {
+        self.overlay.reconcile(|key| live.iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone()).unwrap_or_default())
+    }
+
+    // -- what a save does ------------------------------------------------------
+
+    /// Take the form into a save. Returns false if one is already running, in
+    /// which case the caller must not start another.
+    pub fn begin_save(&mut self) -> bool {
+        if self.saving {
+            return false;
+        }
+        self.saving = true;
+        self.error = None;
+        true
+    }
+
+    /// The save landed: the entity now holds what the user typed, so the staged
+    /// text has nothing left to say, and a read-write form goes back to display.
+    ///
+    /// The overlay is cleared here rather than left for `reconcile`, because a
+    /// save that wrote every dirty field has already made every entry redundant,
+    /// and waiting for the commit to echo back would leave the form briefly
+    /// showing itself as dirty.
+    pub fn saved(&mut self) {
+        self.saving = false;
+        self.error = None;
+        self.overlay.clear();
+        self.mode.stop();
+    }
+
+    /// The save failed. Staged text is kept, so the user can fix and retry.
+    pub fn failed(&mut self, error: SaveError) {
+        self.saving = false;
+        self.error = Some(error);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::SaveErrorKind;
+
+    fn live(pairs: &[(FieldKey, &str)]) -> Vec<(FieldKey, String)> { pairs.iter().map(|(k, v)| (*k, (*v).to_owned())).collect() }
+
+    fn a_failure() -> SaveError { SaveError::plain(SaveErrorKind::Commit, "peer rejected transaction") }
+
+    /// A read-write form the user has already put into edit mode, which is the
+    /// only state in which staging a keystroke does anything.
+    fn editing_form() -> FormState {
+        let mut state = FormState::new(FormMode::ReadWrite);
+        assert!(state.start_editing());
+        state
+    }
+
+    #[test]
+    fn a_read_write_form_starts_out_displaying_and_clean() {
+        let state = FormState::new(FormMode::ReadWrite);
+        assert!(!state.editing());
+        assert!(state.can_start_editing());
+        assert_eq!(state.displayed("topic", "sorting"), "sorting");
+        assert!(!state.is_dirty("topic", "sorting"));
+        assert!(!state.saving());
+        assert!(state.error().is_none());
+    }
+
+    #[test]
+    fn typing_shows_the_staged_text_and_marks_the_field_dirty() {
+        let mut state = editing_form();
+        state.stage("topic", "hashing", "sorting");
+
+        assert_eq!(state.displayed("topic", "sorting"), "hashing");
+        assert!(state.is_dirty("topic", "sorting"));
+        assert_eq!(state.pending("topic", "sorting"), Some("hashing"));
+    }
+
+    #[test]
+    fn an_untouched_field_keeps_following_the_entity_while_another_is_edited() {
+        let mut state = editing_form();
+        state.stage("topic", "hashing", "sorting");
+
+        assert_eq!(state.displayed("name", "general"), "general");
+        assert_eq!(state.displayed("name", "renamed"), "renamed");
+        assert!(!state.is_dirty("name", "renamed"));
+    }
+
+    #[test]
+    fn only_dirty_fields_are_pending_for_a_save() {
+        let mut state = editing_form();
+        state.stage("topic", "hashing", "sorting");
+
+        assert_eq!(state.pending("topic", "sorting"), Some("hashing"));
+        assert_eq!(state.pending("name", "general"), None, "never typed into");
+        assert_eq!(state.pending("topic", "hashing"), None, "the entity already agrees");
+    }
+
+    #[test]
+    fn leaving_edit_mode_discards_what_was_typed() {
+        let mut state = editing_form();
+        state.stage("topic", "hashing", "sorting");
+        state.failed(a_failure());
+
+        assert!(state.stop_editing());
+        assert!(!state.editing());
+        assert_eq!(state.displayed("topic", "sorting"), "sorting");
+        assert!(state.error().is_none(), "a dismissed form has nothing to complain about");
+    }
+
+    #[test]
+    fn an_always_editing_form_keeps_its_text_when_asked_to_stop() {
+        let mut state = FormState::new(FormMode::Write);
+        state.stage("topic", "hashing", "sorting");
+
+        assert!(!state.stop_editing(), "there is no display state to return to");
+        assert!(state.editing());
+        assert_eq!(state.displayed("topic", "sorting"), "hashing");
+    }
+
+    #[test]
+    fn a_form_that_is_not_editing_refuses_keystrokes() {
+        let mut displaying = FormState::new(FormMode::ReadWrite);
+        displaying.stage("topic", "hashing", "sorting");
+        assert_eq!(displaying.displayed("topic", "sorting"), "sorting");
+        assert_eq!(displaying.pending("topic", "sorting"), None);
+
+        let mut read_only = FormState::new(FormMode::Read);
+        read_only.stage("topic", "hashing", "sorting");
+        assert_eq!(read_only.pending("topic", "sorting"), None, "a read-only form can never offer a save");
+    }
+
+    #[test]
+    fn a_read_only_form_never_edits() {
+        let mut state = FormState::new(FormMode::Read);
+        assert!(!state.start_editing());
+        assert!(!state.editing());
+        assert!(!state.can_start_editing());
+    }
+
+    #[test]
+    fn typing_dismisses_the_previous_failure() {
+        let mut state = editing_form();
+        state.failed(a_failure());
+        assert!(state.error().is_some());
+
+        state.stage("topic", "hashing", "sorting");
+        assert!(state.error().is_none());
+    }
+
+    #[test]
+    fn a_failure_names_the_field_it_belongs_to() {
+        let mut state = FormState::new(FormMode::ReadWrite);
+        state.failed(SaveError::plain(SaveErrorKind::Write, "bad value").on_field("topic"));
+
+        assert!(state.field_failed("topic"));
+        assert!(!state.field_failed("name"));
+    }
+
+    #[test]
+    fn a_commit_failure_belongs_to_no_field() {
+        let mut state = FormState::new(FormMode::ReadWrite);
+        state.failed(a_failure());
+
+        assert!(!state.field_failed("topic"));
+        assert!(state.error().is_some(), "but the form still reports it");
+    }
+
+    #[test]
+    fn a_save_in_flight_refuses_a_second_one() {
+        let mut state = FormState::new(FormMode::ReadWrite);
+        assert!(state.begin_save());
+        assert!(state.saving());
+        assert!(!state.begin_save());
+    }
+
+    #[test]
+    fn beginning_a_save_dismisses_the_previous_failure() {
+        let mut state = FormState::new(FormMode::ReadWrite);
+        state.failed(a_failure());
+        state.begin_save();
+        assert!(state.error().is_none());
+    }
+
+    #[test]
+    fn a_landed_save_clears_the_staged_text_and_returns_to_display() {
+        let mut state = editing_form();
+        state.stage("topic", "hashing", "sorting");
+        state.begin_save();
+
+        state.saved();
+
+        assert!(!state.saving());
+        assert!(!state.editing());
+        // The commit has not echoed back yet, so the entity still reads
+        // "sorting" — and the form must not claim to be dirty over it.
+        assert!(!state.is_dirty("topic", "sorting"));
+        assert_eq!(state.pending("topic", "sorting"), None);
+    }
+
+    #[test]
+    fn a_landed_save_leaves_an_always_editing_form_editing() {
+        let mut state = FormState::new(FormMode::Write);
+        state.stage("topic", "hashing", "sorting");
+        state.begin_save();
+
+        state.saved();
+
+        assert!(state.editing());
+        assert!(!state.is_dirty("topic", "sorting"));
+    }
+
+    #[test]
+    fn a_failed_save_keeps_the_staged_text_for_a_retry() {
+        let mut state = editing_form();
+        state.stage("topic", "hashing", "sorting");
+        state.begin_save();
+
+        state.failed(a_failure());
+
+        assert!(!state.saving());
+        assert!(state.editing(), "the user is still mid-edit");
+        assert_eq!(state.pending("topic", "sorting"), Some("hashing"));
+        assert_eq!(state.error().map(SaveError::message), Some("peer rejected transaction"));
+    }
+
+    #[test]
+    fn reconciling_drops_the_fields_the_entity_caught_up_with() {
+        let mut state = editing_form();
+        state.stage("topic", "hashing", "sorting");
+        state.stage("name", "algorithms", "general");
+
+        let dropped = state.reconcile(&live(&[("topic", "hashing"), ("name", "general")]));
+
+        assert!(dropped);
+        // A remote writer typed the same topic, so the field goes back to
+        // following the entity — including the next update, which the stale
+        // entry would otherwise have hidden.
+        assert_eq!(state.displayed("topic", "collation"), "collation");
+        assert_eq!(state.displayed("name", "general"), "algorithms", "still differs");
+    }
+
+    #[test]
+    fn reconciling_reports_no_change_when_nothing_caught_up() {
+        let mut state = editing_form();
+        state.stage("topic", "hashing", "sorting");
+        assert!(!state.reconcile(&live(&[("topic", "collation")])));
+        assert_eq!(state.pending("topic", "collation"), Some("hashing"));
+    }
+
+    #[test]
+    fn pointing_the_form_at_another_entity_discards_the_staged_text() {
+        let (first, second) = (EntityId::new(), EntityId::new());
+        let mut state = editing_form();
+        state.rebase(first);
+        state.stage("topic", "hashing", "sorting");
+        state.failed(a_failure());
+
+        assert!(state.rebase(second));
+        assert_eq!(state.displayed("topic", "sorting"), "sorting");
+        assert!(state.error().is_none(), "the failure belonged to the entity we left");
+    }
+
+    #[test]
+    fn pointing_the_form_at_the_same_entity_changes_nothing() {
+        let entity = EntityId::new();
+        let mut state = editing_form();
+        state.rebase(entity);
+        state.stage("topic", "hashing", "sorting");
+        state.failed(a_failure());
+
+        assert!(!state.rebase(entity));
+        assert_eq!(state.pending("topic", "sorting"), Some("hashing"));
+        assert!(state.error().is_some(), "the failure still belongs to this entity");
+    }
+}
