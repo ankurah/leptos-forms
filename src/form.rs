@@ -1,0 +1,321 @@
+//! The form handle a Leptos component holds.
+//!
+//! This wraps the rules in `state.rs` in signals, keeps the field bindings, and
+//! owns the one transaction a save opens. It deliberately has no subscription
+//! machinery: once a consumer installs `ReactiveGraphObserver`, reading an
+//! ankurah property registers the entity as a dependency of whatever Leptos
+//! scope is running, so a field that reads its property in a view re-renders on
+//! remote updates by itself.
+
+use ankurah::{Context, View};
+use leptos::prelude::*;
+
+use crate::error::{SaveError, SaveErrorKind};
+use crate::field::{FormModel, TextField};
+use crate::mode::{EditTrigger, FormMode};
+use crate::overlay::FieldKey;
+use crate::state::FormState;
+
+/// What the form was built with, and never changes afterwards.
+struct Binding<M: FormModel> {
+    ctx: Context,
+    view: Signal<Option<M::View>>,
+    fields: Vec<TextField<M>>,
+    trigger: EditTrigger,
+}
+
+/// A form over one ankurah entity, staging edits until the user saves.
+///
+/// This exists so a Leptos app can let the user type into an entity without
+/// committing a transaction per keystroke. Keystrokes land in an overlay held
+/// here; the entity is written once, from one transaction, when the user saves.
+/// Fields the user has not touched keep showing the entity live the whole time.
+///
+/// Build it in a component body — it installs a Leptos effect, which needs an
+/// owner — and hand it to field components:
+///
+/// ```ignore
+/// let form = StagedForm::new(ctx(), room.into(), [
+///     TextField::new("topic", |v: &RoomView| v.topic().field_text(), |m, t| m.topic().stage_text(t)),
+/// ]);
+/// view! { <TextInput form=form field="topic" label="Topic"/> }
+/// ```
+///
+/// `StagedForm` is `Copy`, like a Leptos signal, so it can be moved into as many
+/// closures as the view needs.
+pub struct StagedForm<M: FormModel> {
+    binding: StoredValue<Binding<M>>,
+    state: RwSignal<FormState>,
+}
+
+/// Hand-written so that `M` — a model type nobody ever clones — is not required
+/// to be `Clone` or `Copy` itself. Both fields are Leptos handles, which are
+/// `Copy` however large the value behind them is.
+impl<M: FormModel> Clone for StagedForm<M> {
+    fn clone(&self) -> Self { *self }
+}
+impl<M: FormModel> Copy for StagedForm<M> {}
+
+impl<M: FormModel> StagedForm<M> {
+    /// Bind a form to an entity and a list of fields.
+    ///
+    /// The entity arrives as a signal rather than a value so the form can follow
+    /// a selection — pointing it at a different entity discards text typed into
+    /// the previous one, which is the only safe thing to do with keystrokes that
+    /// were meant for something else.
+    ///
+    /// Every field the form can ever save is declared here. Components name
+    /// fields by key and never introduce new ones, so the save always writes a
+    /// list the caller wrote down, in the order they wrote it.
+    ///
+    /// Defaults to [`FormMode::ReadWrite`] and [`EditTrigger::Field`]; use
+    /// [`with_mode`](Self::with_mode) and [`with_edit_trigger`](Self::with_edit_trigger) to change
+    /// them.
+    pub fn new(ctx: Context, view: Signal<Option<M::View>>, fields: impl IntoIterator<Item = TextField<M>>) -> Self {
+        let form = Self {
+            binding: StoredValue::new(Binding { ctx, view, fields: fields.into_iter().collect(), trigger: EditTrigger::Field }),
+            state: RwSignal::new(FormState::new(FormMode::ReadWrite)),
+        };
+        form.follow_entity();
+        form
+    }
+
+    /// Set what the form lets the user do. Resets any staged text, so call it
+    /// while building the form.
+    pub fn with_mode(self, mode: FormMode) -> Self {
+        self.state.set(FormState::new(mode));
+        self
+    }
+
+    /// Set what gesture starts editing.
+    pub fn with_edit_trigger(self, trigger: EditTrigger) -> Self {
+        self.binding.update_value(|b| b.trigger = trigger);
+        self
+    }
+
+    // -- reacting to the entity ------------------------------------------------
+
+    /// Watch the entity so staged text can be retired when the entity catches up
+    /// with it, and discarded when the form is pointed somewhere else.
+    ///
+    /// The effect reads every bound field, which is what subscribes it: an
+    /// ankurah property read registers the entity's broadcast with the running
+    /// Leptos scope, so any remote change to the entity re-runs this.
+    fn follow_entity(&self) {
+        let form = *self;
+        Effect::new(move |_| {
+            let Some(view) = form.entity().get() else { return };
+            let id = view.id();
+            let live = form.binding.with_value(|b| b.fields.iter().map(|f| (f.key(), f.live(&view))).collect::<Vec<_>>());
+
+            // Decide and apply without notifying, then notify once if anything
+            // actually moved. A remote change that touches no staged field must
+            // not wake every field component for nothing.
+            let (mut rebased, mut reconciled) = (false, false);
+            form.state.update_untracked(|s| {
+                rebased = s.rebase(id);
+                reconciled = s.reconcile(&live);
+            });
+            if rebased || reconciled {
+                form.state.notify();
+            }
+        });
+    }
+
+    // -- what the form is bound to ---------------------------------------------
+
+    /// The entity this form edits.
+    pub fn entity(&self) -> Signal<Option<M::View>> { self.binding.with_value(|b| b.view) }
+
+    /// What gesture starts editing.
+    pub fn edit_trigger(&self) -> EditTrigger { self.binding.with_value(|b| b.trigger) }
+
+    /// What this form lets the user do.
+    pub fn mode(&self) -> FormMode { self.state.with(FormState::mode) }
+
+    /// The field bound to `key`.
+    ///
+    /// # Panics
+    /// If no field with that key was declared, which is a wiring mistake: the
+    /// key in a component does not match any key in the list passed to
+    /// [`new`](Self::new). It fails on the first render, every time.
+    fn field(&self, key: FieldKey) -> TextField<M> {
+        self.binding
+            .with_value(|b| b.fields.iter().find(|f| f.key() == key).cloned())
+            .unwrap_or_else(|| panic!("this form has no field named `{key}` — add it to the list passed to StagedForm::new"))
+    }
+
+    /// What the entity currently says this field holds.
+    ///
+    /// Registers the entity as a dependency of the running Leptos scope, so a
+    /// caller inside a view re-renders when the entity changes.
+    pub fn live(&self, key: FieldKey) -> String {
+        match self.entity().get() {
+            Some(view) => self.field(key).live(&view),
+            None => String::new(),
+        }
+    }
+
+    /// The same, without registering a dependency — for event handlers, which
+    /// want today's value and no subscription.
+    fn live_untracked(&self, key: FieldKey) -> String { untrack(|| self.live(key)) }
+
+    // -- what a field shows ----------------------------------------------------
+
+    /// What this field should display: what the user typed if they typed
+    /// anything, otherwise what the entity says.
+    pub fn displayed(&self, key: FieldKey) -> String {
+        let live = self.live(key);
+        self.state.with(|s| s.displayed(key, &live))
+    }
+
+    /// Whether this field has staged text that still differs from the entity —
+    /// that is, whether a save would write it.
+    pub fn is_dirty(&self, key: FieldKey) -> bool {
+        let live = self.live(key);
+        self.state.with(|s| s.is_dirty(key, &live))
+    }
+
+    /// Whether any field would be written by a save.
+    pub fn has_dirty(&self) -> bool {
+        let Some(view) = self.entity().get() else { return false };
+        let live = self.binding.with_value(|b| b.fields.iter().map(|f| (f.key(), f.live(&view))).collect::<Vec<_>>());
+        self.state.with(|s| live.iter().any(|(key, value)| s.is_dirty(key, value)))
+    }
+
+    /// Whether the last failure was attributed to this field.
+    pub fn field_failed(&self, key: FieldKey) -> bool { self.state.with(|s| s.field_failed(key)) }
+
+    // -- edit mode -------------------------------------------------------------
+
+    /// Whether the form is editing right now.
+    pub fn editing(&self) -> bool { self.state.with(FormState::editing) }
+
+    /// Whether an edit gesture could still do something. A control that offers
+    /// to start editing uses this to decide whether to render at all.
+    pub fn can_start_editing(&self) -> bool { self.state.with(FormState::can_start_editing) }
+
+    /// Start editing. Returns whether the form actually entered edit mode, so a
+    /// caller can run an on-start action — focusing an input, say — exactly once.
+    pub fn start_editing(&self) -> bool {
+        if !self.state.with_untracked(FormState::can_start_editing) {
+            return false;
+        }
+        self.state.update(|s| {
+            s.start_editing();
+        });
+        true
+    }
+
+    /// Stop editing and discard everything the user typed. Returns whether the
+    /// form actually left edit mode.
+    pub fn stop_editing(&self) -> bool {
+        let mut stopped = false;
+        self.state.update(|s| stopped = s.stop_editing());
+        stopped
+    }
+
+    /// A click landed on a bound field. Starts editing if the form's trigger
+    /// says clicks on fields do that.
+    pub fn field_clicked(&self) -> bool { self.edit_trigger().field_click_starts_editing() && self.start_editing() }
+
+    /// A click landed on the form's container, away from any field. Starts
+    /// editing only under [`EditTrigger::Form`]. Wire it to whatever element
+    /// wraps the form.
+    pub fn container_clicked(&self) -> bool { self.edit_trigger().container_click_starts_editing() && self.start_editing() }
+
+    // -- saving ----------------------------------------------------------------
+
+    /// Whether a save is in flight.
+    pub fn saving(&self) -> bool { self.state.with(FormState::saving) }
+
+    /// How the last save failed, if it did.
+    pub fn error(&self) -> Option<SaveError> { self.state.with(|s| s.error().cloned()) }
+
+    /// Dismiss the error. Typing dismisses it too; this is for an explicit
+    /// close button.
+    pub fn clear_error(&self) {
+        if self.state.with_untracked(|s| s.error().is_some()) {
+            self.state.update(FormState::clear_error);
+        }
+    }
+
+    /// Write every dirty field to the entity in one transaction, and record the
+    /// outcome on the form.
+    ///
+    /// Only dirty fields are written: a field the user never touched, or typed
+    /// back to what the entity already said, contributes nothing to the
+    /// transaction, so a form does not clobber a property some other writer
+    /// changed while it was open.
+    ///
+    /// Awaitable, so a caller can act on the result — navigate away, close a
+    /// dialog. [`submit`](Self::submit) is the fire-and-forget version.
+    pub async fn save(self) -> Result<(), SaveError> {
+        if !self.state.try_update(FormState::begin_save).unwrap_or(false) {
+            // Deliberately not recorded on the form: the save already running
+            // owns the error slot, and this call changed nothing.
+            return Err(SaveError::plain(SaveErrorKind::Busy, "a save is already in flight"));
+        }
+        match self.write().await {
+            Ok(()) => {
+                self.state.update(FormState::saved);
+                Ok(())
+            }
+            Err(error) => {
+                self.state.update(|s| s.failed(error.clone()));
+                Err(error)
+            }
+        }
+    }
+
+    /// Save without waiting for the result. The form's own state carries the
+    /// outcome: [`saving`](Self::saving) while it runs, [`error`](Self::error)
+    /// if it fails.
+    pub fn submit(self) {
+        leptos::task::spawn_local(async move {
+            let _ = self.save().await;
+        });
+    }
+
+    /// The transaction itself, with no form-state bookkeeping around it.
+    async fn write(self) -> Result<(), SaveError> {
+        let (ctx, entity, fields) = self.binding.with_value(|b| (b.ctx.clone(), b.view, b.fields.clone()));
+        let Some(view) = entity.get_untracked() else {
+            return Err(SaveError::plain(SaveErrorKind::NoEntity, "this form is not bound to an entity"));
+        };
+
+        // Settle what to write before opening the transaction. Reading the
+        // staged text and the live values together, once, means the dirty set
+        // cannot shift underneath the loop that applies it.
+        let pending: Vec<(TextField<M>, String)> = self.state.with_untracked(|s| {
+            fields.iter().filter_map(|f| s.pending(f.key(), &f.live(&view)).map(|text| (f.clone(), text.to_owned()))).collect()
+        });
+        if pending.is_empty() {
+            // Nothing differs from the entity, so there is nothing to commit.
+            // The caller still gets a success, and the form still tidies up.
+            return Ok(());
+        }
+
+        let trx = ctx.begin();
+        {
+            let mutable = trx.edit::<M>(view.entity()).map_err(|e| SaveError::from_source(SaveErrorKind::AccessDenied, e))?;
+            for (field, text) in &pending {
+                field.apply(&*mutable, text).map_err(|e| SaveError::from_source(SaveErrorKind::Write, e).on_field(field.key()))?;
+            }
+            // `mutable` borrows the transaction; it has to go out of scope
+            // before the commit below, which consumes it.
+        }
+        trx.commit().await.map_err(|e| SaveError::from_source(SaveErrorKind::Commit, e))?;
+        Ok(())
+    }
+
+    /// Record what the user typed into a field.
+    ///
+    /// Typing a field back to what the entity already says removes the staged
+    /// entry rather than storing a matching one, so the field resumes following
+    /// the entity and stops counting as dirty.
+    pub fn stage(&self, key: FieldKey, typed: impl Into<String>) {
+        let live = self.live_untracked(key);
+        self.state.update(|s| s.stage(key, typed, &live));
+    }
+}
