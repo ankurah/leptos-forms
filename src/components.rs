@@ -13,14 +13,19 @@
 //! out the same way. Instead each control carries the same data attributes the
 //! React original used, so a stylesheet drives the whole thing:
 //!
-//! - `data-field="<key>"` on the wrapper, and `data-field-type` (`text`,
-//!   `textarea`)
-//! - `data-editing` when the form is in edit mode
-//! - `data-dirty` when this field would be written by a save
-//! - `data-error` when the last save failed on this field
-//! - `data-can-edit` when clicking would start editing
+//! - `data-field="<key>"` and `data-field-type` (`text`, `textarea`) on the
+//!   wrapper
+//! - `data-editing` on the wrapper, when the form is in edit mode
+//! - `data-dirty` on the wrapper, the label and the control, when this field
+//!   would be written by a save
+//! - `data-error` on the wrapper and the control, when the last save failed on
+//!   this field; the control also carries `aria-invalid`
+//! - `data-can-edit` on the wrapper, when clicking this control would start
+//!   editing
 //!
-//! Each is present-or-absent, never `="false"`, so `[data-dirty]` selects.
+//! Each is present-or-absent, never `="false"`, so `[data-dirty]` selects. No
+//! class is added to anything, so a stylesheet's own classes are the only ones
+//! present.
 
 use leptos::prelude::*;
 
@@ -101,11 +106,12 @@ where
                 node_ref=input_ref
                 id=field
                 type=input_type
-                class="ankurahFieldInput"
                 prop:value=move || form.displayed(field)
                 placeholder=placeholder.unwrap_or_default()
                 disabled=move || !form.editing()
                 style=move || view_mode_style(form.editing())
+                data-dirty=move || flag(form.is_dirty(field))
+                data-error=move || flag(form.field_failed(field))
                 aria-invalid=move || flag(form.field_failed(field))
                 on:input=move |ev| form.stage(field, event_target_value(&ev))
             />
@@ -157,12 +163,13 @@ where
             <textarea
                 node_ref=input_ref
                 id=field
-                class="ankurahFieldInput"
                 rows=rows
                 prop:value=move || form.displayed(field)
                 placeholder=placeholder.unwrap_or_default()
                 disabled=move || !form.editing()
                 style=move || view_mode_style(form.editing())
+                data-dirty=move || flag(form.is_dirty(field))
+                data-error=move || flag(form.field_failed(field))
                 aria-invalid=move || flag(form.field_failed(field))
                 on:input=move |ev| form.stage(field, event_target_value(&ev))
             ></textarea>
