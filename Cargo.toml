@@ -1,0 +1,21 @@
+[package]
+name = "ankurah-leptos-forms"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Staged-edit forms for Ankurah entities in Leptos"
+repository = "https://github.com/ankurah/leptos-forms"
+publish = false
+
+[dependencies]
+# Published crates, not path deps: this crate has to build on its own, and the
+# consumers it targets (community/leptos-app, ankurah-leptos-template) both pin
+# `=0.9.0` from crates.io. See README "Dependency choices".
+ankurah = { version = "=0.9.0" }
+ankurah-signals = { version = "=0.9.0", features = ["reactive-graph"] }
+leptos = { version = "0.8.12" }
+
+[dev-dependencies]
+# The derive feature is only needed to define a model in the trait-dispatch test.
+ankurah = { version = "=0.9.0", features = ["derive"] }
+serde = { version = "1.0", features = ["derive"] }
