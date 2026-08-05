@@ -36,10 +36,13 @@ struct Binding<M: FormModel> {
 ///
 /// ```ignore
 /// let form = StagedForm::new(ctx(), room.into(), [
-///     TextField::new("topic", |v: &RoomView| v.topic().field_text(), |m, t| m.topic().stage_text(t)),
+///     TextField::new("topic", |v: &RoomView| v.topic().field_text(), |m, text| m.topic().stage_text(text)),
 /// ]);
 /// view! { <TextInput form=form field="topic" label="Topic"/> }
 /// ```
+///
+/// Nothing above names the model: annotating each read closure with its view
+/// type settles it, here and for every field.
 ///
 /// `StagedForm` is `Copy`, like a Leptos signal, so it can be moved into as many
 /// closures as the view needs.

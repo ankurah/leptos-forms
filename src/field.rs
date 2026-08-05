@@ -150,9 +150,9 @@ impl<M: Model> TextField<M> {
     /// Bind `key` to a property.
     ///
     /// ```ignore
-    /// TextField::<Room>::new(
+    /// TextField::new(
     ///     "topic",
-    ///     |view| view.topic().field_text(),
+    ///     |view: &RoomView| view.topic().field_text(),
     ///     |mutable, text| mutable.topic().stage_text(text),
     /// )
     /// ```
@@ -160,9 +160,19 @@ impl<M: Model> TextField<M> {
     /// The two closures must address the same property. Nothing checks that
     /// they do — it is the one thing this binding cannot verify, and the reason
     /// they are written adjacent to each other in one call.
-    pub fn new<R, W>(key: FieldKey, read: R, write: W) -> Self
+    ///
+    /// The read closure names the view type, and that is what tells the compiler
+    /// which model this field belongs to. It takes `&V` with `V: View<Model = M>`
+    /// rather than the shorter-looking `&M::View`, because a projection cannot be
+    /// run backwards: from `M::View == RoomView` there is no way to recover
+    /// `M == Room`, and every write closure would then need its parameter
+    /// annotated by hand. Going through `View::Model` runs the other way, so
+    /// annotating the read closure alone settles the whole binding.
+    pub fn new<V, R, W>(key: FieldKey, read: R, write: W) -> Self
     where
-        R: Fn(&M::View) -> String + Send + Sync + 'static,
+        M: Model<View = V>,
+        V: View<Model = M>,
+        R: Fn(&V) -> String + Send + Sync + 'static,
         W: Fn(&M::Mutable, &str) -> Result<(), MutationError> + Send + Sync + 'static,
     {
         Self { key, read: Arc::new(read), write: Arc::new(write) }
