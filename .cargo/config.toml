@@ -1,0 +1,11 @@
+# Lets this crate be checked for wasm on its own: `cargo check --target
+# wasm32-unknown-unknown`.
+#
+# Ankurah pulls in getrandom transitively, and getrandom 0.3 refuses to build
+# for wasm32-unknown-unknown unless it is told which backend to use. Both target
+# consumers set the same flag; theirs is what applies when this crate is built
+# as their dependency, so this file matters only when this repo is the one being
+# built. Scoped to the wasm target rather than set globally, so the host build
+# the tests run on is left alone.
+[target.wasm32-unknown-unknown]
+rustflags = ["--cfg", "getrandom_backend=\"wasm_js\""]

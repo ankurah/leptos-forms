@@ -20,6 +20,22 @@ leptos = { version = "0.8.12" }
 # Cargo unifies this to whatever they chose.
 web-sys = { version = "0.3", features = ["HtmlElement"] }
 
+# What wasm needs on top of the above, all of it matching what both consumers
+# already declare — so none of it changes how the crate builds inside them.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# Not optional on wasm: ankurah-core 0.9.0 calls `wasm_bindgen_futures::spawn_local`
+# on this target, and the `wasm` feature is what brings that crate in. Without
+# it ankurah-core does not compile for wasm at all.
+ankurah = { version = "=0.9.0", features = ["wasm"] }
+# Not used by any code here. Ankurah pulls getrandom in transitively, and on
+# wasm both major lines refuse to build until they are told which browser
+# backend to use — 0.3 through a feature plus the rustflag in
+# `.cargo/config.toml`, 0.2 through its own feature. Declaring them turns those
+# features on so this crate can be checked for wasm on its own; Cargo unifies
+# features, so a consumer that already sets them is unaffected.
+getrandom_03 = { package = "getrandom", version = "0.3", features = ["wasm_js"] }
+getrandom_02 = { package = "getrandom", version = "0.2", features = ["js"] }
+
 [dev-dependencies]
 # The derive feature is only needed to define a model in the trait-dispatch test.
 ankurah = { version = "=0.9.0", features = ["derive"] }

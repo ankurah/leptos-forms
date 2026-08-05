@@ -149,6 +149,30 @@ loose where the others are pinned: the consumers pin the whole wasm-bindgen
 family exactly, because `ankurah-signals` 0.9.0 breaks on newer ones, and Cargo
 unifies this to whatever they chose.
 
+Both build targets are checked:
+
+```
+cargo test                                # host: the rules, and the bindings
+cargo check --target wasm32-unknown-unknown   # what the consumers ship
+```
+
+The wasm build needs three things that the host build does not, and the
+manifest declares all of them under `[target.'cfg(target_arch = "wasm32")']`,
+matching what both consumers already set:
+
+- `ankurah`'s `wasm` feature. Not optional: `ankurah-core` 0.9.0 calls
+  `wasm_bindgen_futures::spawn_local` on this target, and that feature is what
+  brings the crate in. Without it `ankurah-core` does not compile for wasm at
+  all.
+- `getrandom` 0.3 with `wasm_js`, and 0.2 with `js`. Neither is used by any code
+  here; ankurah pulls them in transitively, and both refuse to build for wasm
+  until told which browser backend to use.
+- The `getrandom_backend="wasm_js"` rustflag, in `.cargo/config.toml`, scoped to
+  the wasm target so the host build the tests run on is left alone.
+
+None of it changes how the crate builds inside a consumer, which has its own
+copies of the same settings; it is what lets this repo be checked on its own.
+
 ## Deliberate deviations from ankurah-react-forms
 
 **Fields bind by closure, not by name.** React-forms writes `<Field name="email"/>`

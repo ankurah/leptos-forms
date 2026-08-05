@@ -152,6 +152,9 @@ impl<M: FormModel> StagedForm<M> {
     ///
     /// Registers the entity as a dependency of the running Leptos scope, so a
     /// caller inside a view re-renders when the entity changes.
+    ///
+    /// # Panics
+    /// If `key` names no field declared on this form.
     pub fn live(&self, key: FieldKey) -> String {
         match self.entity().get() {
             Some(view) => self.field(key).live(&view),
@@ -167,6 +170,9 @@ impl<M: FormModel> StagedForm<M> {
 
     /// What this field should display: what the user typed if they typed
     /// anything, otherwise what the entity says.
+    ///
+    /// # Panics
+    /// If `key` names no field declared on this form.
     pub fn displayed(&self, key: FieldKey) -> String {
         let live = self.live(key);
         self.state.with(|s| s.displayed(key, &live))
@@ -174,6 +180,9 @@ impl<M: FormModel> StagedForm<M> {
 
     /// Whether this field has staged text that still differs from the entity —
     /// that is, whether a save would write it.
+    ///
+    /// # Panics
+    /// If `key` names no field declared on this form.
     pub fn is_dirty(&self, key: FieldKey) -> bool {
         let live = self.live(key);
         self.state.with(|s| s.is_dirty(key, &live))
@@ -317,6 +326,11 @@ impl<M: FormModel> StagedForm<M> {
     /// Typing a field back to what the entity already says removes the staged
     /// entry rather than storing a matching one, so the field resumes following
     /// the entity and stops counting as dirty.
+    ///
+    /// A form that is not editing refuses the keystroke.
+    ///
+    /// # Panics
+    /// If `key` names no field declared on this form.
     pub fn stage(&self, key: FieldKey, typed: impl Into<String>) {
         let live = self.live_untracked(key);
         self.state.update(|s| s.stage(key, typed, &live));
