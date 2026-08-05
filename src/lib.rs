@@ -40,7 +40,8 @@
 //!
 //! [`StagedForm`] is the handle; it is `Copy`, like a Leptos signal. Each
 //! [`TextField`] binds one key to one property with a read closure and a write
-//! closure.
+//! closure. [`TextInput`] and [`TextArea`] render a bound field. See the README
+//! for a worked example and the rough edges.
 
 mod error;
 mod field;
@@ -49,9 +50,13 @@ mod mode;
 mod overlay;
 mod state;
 
+pub mod components;
+
 pub use error::{SaveError, SaveErrorKind};
 pub use field::{FieldText, FormModel, TextField, TextProperty};
 pub use form::StagedForm;
 pub use mode::{EditTrigger, FormMode};
 pub use overlay::{FieldKey, Overlay};
 pub use state::FormState;
+
+pub use components::{CancelButton, SaveButton, TextArea, TextInput};
