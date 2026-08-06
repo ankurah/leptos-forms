@@ -117,6 +117,18 @@ impl FormState {
         true
     }
 
+    /// Point the form at nothing, discarding everything that belonged to the
+    /// entity it was pointed at: the staged text and the failure raised on it.
+    ///
+    /// Returns whether anything was discarded. Edit mode is left alone — the
+    /// user is still in the middle of an edit gesture, and the entity may be
+    /// back on the next tick.
+    pub fn unbind(&mut self) -> bool {
+        let discarded = self.overlay.unbind();
+        let complained = self.error.take().is_some();
+        discarded || complained
+    }
+
     /// Drop staged text the entity has caught up with.
     ///
     /// Call this when the entity changes, passing the live value of every bound
@@ -382,6 +394,27 @@ mod tests {
         assert!(state.rebase(second));
         assert_eq!(state.displayed("topic", "sorting"), "sorting");
         assert!(state.error().is_none(), "the failure belonged to the entity we left");
+    }
+
+    #[test]
+    fn pointing_the_form_at_nothing_discards_the_edit_it_was_in_the_middle_of() {
+        let entity = EntityId::new();
+        let mut state = editing_form();
+        state.rebase(entity);
+        state.stage("topic", "hashing", "sorting");
+        state.failed(a_failure());
+
+        assert!(state.unbind());
+        assert_eq!(state.displayed("topic", "sorting"), "sorting");
+        assert!(state.error().is_none());
+
+        // And the same entity coming back is a fresh binding, not a resumption:
+        // without forgetting the id, `rebase` would see no move and the stale
+        // text would survive indefinitely.
+        assert!(state.rebase(entity));
+        assert_eq!(state.displayed("topic", "sorting"), "sorting");
+        assert_eq!(state.pending("topic", "sorting"), None);
+        assert!(state.error().is_none());
     }
 
     #[test]

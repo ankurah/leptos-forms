@@ -115,6 +115,22 @@ impl Overlay {
         true
     }
 
+    /// Point the overlay at nothing, discarding the keystrokes with the binding.
+    ///
+    /// A form whose entity signal goes empty has nothing to write to, so the
+    /// text typed into the entity that left cannot be saved and must not be
+    /// shown. Forgetting the entity as well as the text is what makes that same
+    /// entity coming back count as a move: [`rebase`](Overlay::rebase) compares
+    /// ids, so an overlay still remembering the old id would see no move and
+    /// keep whatever it was holding. Returns whether anything was there to
+    /// discard.
+    pub fn unbind(&mut self) -> bool {
+        let bound = self.entity.take().is_some();
+        let staged = !self.staged.is_empty();
+        self.staged.clear();
+        bound || staged
+    }
+
     /// Discard every keystroke, staying pointed at the same entity.
     pub fn clear(&mut self) { self.staged.clear(); }
 }
@@ -246,6 +262,20 @@ mod tests {
 
         assert!(!overlay.rebase(entity));
         assert_eq!(overlay.staged("name"), Some("Grace"));
+    }
+
+    #[test]
+    fn unbinding_forgets_the_entity_so_the_same_one_returning_is_a_move() {
+        let entity = EntityId::new();
+        let mut overlay = Overlay::new();
+        overlay.rebase(entity);
+        overlay.stage("name", "Grace", "Ada");
+
+        assert!(overlay.unbind());
+        assert!(overlay.is_empty());
+        assert_eq!(overlay.entity(), None);
+        assert!(overlay.rebase(entity), "the same entity coming back is a move again");
+        assert!(!Overlay::new().unbind(), "an overlay that was never bound has nothing to discard");
     }
 
     #[test]

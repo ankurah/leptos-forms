@@ -99,7 +99,8 @@ impl<M: FormModel> StagedForm<M> {
     // -- reacting to the entity ------------------------------------------------
 
     /// Watch the entity so staged text can be retired when the entity catches up
-    /// with it, and discarded when the form is pointed somewhere else.
+    /// with it, and discarded when the form is pointed somewhere else — at
+    /// another entity, or at nothing.
     ///
     /// The effect reads every bound field, which is what subscribes it: an
     /// ankurah property read registers the entity's broadcast with the running
@@ -107,7 +108,20 @@ impl<M: FormModel> StagedForm<M> {
     fn follow_entity(&self) {
         let form = *self;
         Effect::new(move |_| {
-            let Some(view) = form.entity().get() else { return };
+            let Some(view) = form.entity().get() else {
+                // The form now edits nothing, so the keystrokes have no target
+                // and the failure has nothing to be about. Both go, along with
+                // the record of which entity they belonged to — otherwise that
+                // entity returning would look to `rebase` like a form that never
+                // moved, and the stale text would win over the entity's own
+                // values for as long as the form lived.
+                let mut unbound = false;
+                form.state.update_untracked(|s| unbound = s.unbind());
+                if unbound {
+                    form.state.notify();
+                }
+                return;
+            };
             let id = view.id();
             let live = form.binding.with_value(|b| b.fields.iter().map(|f| (f.key(), f.live(&view))).collect::<Vec<_>>());
 
