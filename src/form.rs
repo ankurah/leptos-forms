@@ -126,6 +126,10 @@ impl<M: FormModel> StagedForm<M> {
     /// once dropped that binding, and a `with_mode` call after the entity had
     /// been followed left every later save unacknowledged — committed, but
     /// stuck in edit mode.)
+    ///
+    /// A save already in flight also survives this, because a mode change
+    /// cannot call back a transaction on the wire: forgetting it would only let
+    /// the next click open a second one over the first.
     pub fn with_mode(self, mode: FormMode) -> Self {
         self.state.update(|state| state.set_mode(mode));
         self

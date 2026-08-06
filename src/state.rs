@@ -41,13 +41,19 @@ impl FormState {
     /// points at — a fact only the reconcile effect maintains, and a mode
     /// change does not re-run it — and a form that has forgotten its entity
     /// can never acknowledge a commit again: a later save would land, retire
-    /// nothing, and leave the form in edit mode. So the keystrokes and the
-    /// error go with the old mode; the binding stays.
-    pub fn set_mode(&mut self, mode: FormMode) {
+    /// nothing, and leave the form in edit mode.
+    ///
+    /// A save already in flight stays in flight, for a harder reason than the
+    /// binding: a mode change cannot call back a transaction that is on the
+    /// wire, so clearing the flag would not stop that save, it would only make
+    /// the form forget it — and the next click would open a second transaction
+    /// over the first. The save that is running clears the flag when it
+    /// completes. So the keystrokes and the error go with the old mode; the
+    /// binding and the save in flight stay.
+    pub(crate) fn set_mode(&mut self, mode: FormMode) {
         self.overlay.clear();
         self.mode = ModeState::new(mode);
         self.error = None;
-        self.saving = false;
     }
 
     // -- what the form is doing ------------------------------------------------
@@ -450,6 +456,20 @@ mod tests {
         assert!(state.begin_save());
         assert!(state.saving());
         assert!(!state.begin_save());
+    }
+
+    #[test]
+    fn a_mode_change_does_not_forget_a_save_already_in_flight() {
+        // A mode change cannot call back a transaction that is on the wire, so
+        // clearing the flag would not stop the save — it would only hide it, and
+        // the next click would open a second transaction over the first.
+        let mut state = FormState::new(FormMode::ReadWrite);
+        assert!(state.begin_save());
+
+        state.set_mode(FormMode::ReadWrite);
+
+        assert!(state.saving(), "the transaction is still out there");
+        assert!(!state.begin_save(), "so a second save is still refused");
     }
 
     #[test]
