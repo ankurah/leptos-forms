@@ -14,10 +14,12 @@ publish = false
 ankurah = { version = "=0.9.0" }
 ankurah-signals = { version = "=0.9.0", features = ["reactive-graph"] }
 leptos = { version = "0.8.12" }
-# Only for `HtmlElement::focus`, so clicking a field to start editing also puts
-# the cursor in it. Deliberately an unpinned minor range: the consumers pin the
-# wasm-bindgen family exactly (ankurah-signals 0.9.0 breaks on newer ones), and
-# Cargo unifies this to whatever they chose.
+# `HtmlElement`, for the focus call that follows a click into a field. Declared
+# directly rather than reached through `leptos::web_sys`: leptos re-exports it
+# for its own macros, not as a surface downstream crates are meant to build on,
+# and upstream says so. The range is deliberately loose — Cargo unifies it with
+# whatever web-sys the consumer's pinned wasm-bindgen family already resolved,
+# so declaring it adds no second version to keep in step.
 web-sys = { version = "0.3", features = ["HtmlElement"] }
 
 # What wasm needs on top of the above, all of it matching what both consumers

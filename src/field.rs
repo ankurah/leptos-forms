@@ -121,6 +121,14 @@ pub trait FieldText {
     /// show — but it does mean a deserialization failure looks exactly like an
     /// empty field. A consumer that needs to tell them apart writes its own read
     /// closure and renders the error itself.
+    ///
+    /// The field stays editable and savable on top of that, which is the point:
+    /// it shows `""`, what the user types is compared against `""` to decide
+    /// whether it is dirty, and a save writes the typed text straight over the
+    /// property that would not read. So a property holding something undecodable
+    /// can be typed back into shape from the form. A field nobody touches is
+    /// never part of a save, so an unreadable value nobody has edited is left
+    /// exactly as it is.
     fn field_text(self) -> String;
 }
 

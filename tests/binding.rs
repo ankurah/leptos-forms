@@ -7,11 +7,14 @@
 //! can declare — a text CRDT, an optional last-writer-wins register, a required
 //! one — with the field's closures written identically for all three.
 //!
-//! It also compiles the README's example, so the documented usage cannot drift
-//! away from the API.
+//! It also compiles a transcription of the README's example, so the API the
+//! documented usage rests on cannot change without a failure here. The two
+//! copies are kept in step by hand — nothing includes one in the other, and the
+//! `#[component]` wrapper the README shows is not compiled anywhere.
 //!
-//! Not tested here: a save reaching storage. That needs a node, a storage
-//! engine and a Leptos reactive owner; see the README's rough edges.
+//! Not tested here: a save reaching storage. That needs a node, a storage engine
+//! and a Leptos reactive owner, and so does anything that would drive
+//! `StagedForm`'s signals; see the README's rough edges.
 
 use ankurah::{Context, Model};
 use ankurah_leptos_forms::{CancelButton, FieldText, SaveButton, StagedForm, TextField, TextInput, TextProperty};
@@ -55,23 +58,18 @@ fn a_field_binds_the_same_way_to_a_text_crdt_and_to_either_register() {
     assert_eq!(keys, ["name", "topic", "slug"]);
 }
 
-#[test]
-fn the_declared_order_is_the_order_a_save_would_write_in() {
-    // A form writes its fields in the order they were declared, so the list a
-    // caller wrote down is the list that reaches the transaction.
-    let fields = room_fields();
-    assert_eq!(fields.first().map(TextField::key), Some("name"));
-    assert_eq!(fields.last().map(TextField::key), Some("slug"));
-}
-
-/// The README's example, compiled.
+/// A copy of the README's example, compiled.
 ///
 /// Never called — building a form allocates in the Leptos arena and installs an
 /// effect, so running it needs a reactive owner this test has no reason to start.
-/// Compiling it is what is wanted: it proves the public API is usable exactly as
-/// documented, that a component accepts the form by value in as many places as a
-/// view needs, and that naming the model once lets every field's closures infer.
-/// If the README drifts from what the crate offers, this stops building.
+/// Compiling it is what is wanted: it pins the API shapes this usage rests on —
+/// that a component accepts the form by value in as many places as a view needs,
+/// and that naming the model once lets every field's closures infer — so the
+/// crate cannot change out from under them without a build failure here.
+///
+/// What it does not do is check the README. The copy is transcribed by hand and
+/// nothing ties the two, so the README can drift from this and this will still
+/// build; only a person editing one and then the other keeps them in step.
 #[allow(dead_code)]
 fn readme_example(ctx: Context, room: RwSignal<Option<RoomView>>) -> impl IntoView {
     let form = StagedForm::new(
