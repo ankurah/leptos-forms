@@ -71,18 +71,21 @@ impl Overlay {
     /// arriving and the form reacting to it.
     pub fn is_dirty(&self, key: FieldKey, live: &str) -> bool { matches!(self.staged.get(key), Some(typed) if typed != live) }
 
-    /// Record a keystroke.
+    /// Record a keystroke. Returns whether the overlay actually changed.
     ///
     /// Typing a field back to what the entity already says removes the entry
     /// rather than storing a matching one, so the field resumes tracking the
     /// entity live and stops counting as dirty.
-    pub fn stage(&mut self, key: FieldKey, typed: impl Into<String>, live: &str) {
+    pub fn stage(&mut self, key: FieldKey, typed: impl Into<String>, live: &str) -> bool {
         let typed = typed.into();
         if typed == live {
-            self.staged.remove(key);
-        } else {
-            self.staged.insert(key, typed);
+            return self.staged.remove(key).is_some();
         }
+        if self.staged.get(key).is_some_and(|already| *already == typed) {
+            return false;
+        }
+        self.staged.insert(key, typed);
+        true
     }
 
     /// Drop the entries the entity has caught up with.

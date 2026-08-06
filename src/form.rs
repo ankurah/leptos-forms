@@ -275,9 +275,16 @@ impl<M: FormModel> StagedForm<M> {
 
     /// Stop editing and discard everything the user typed. Returns whether the
     /// form actually left edit mode.
+    ///
+    /// A form that was not editing is left entirely alone, subscribers included:
+    /// a cancel button on a read-only form, or a second click on one already
+    /// displaying, must not re-render every field for nothing.
     pub fn stop_editing(&self) -> bool {
         let mut stopped = false;
-        self.state.update(|s| stopped = s.stop_editing());
+        self.state.update_untracked(|s| stopped = s.stop_editing());
+        if stopped {
+            self.state.notify();
+        }
         stopped
     }
 
@@ -401,13 +408,19 @@ impl<M: FormModel> StagedForm<M> {
     /// entry rather than storing a matching one, so the field resumes following
     /// the entity and stops counting as dirty.
     ///
-    /// A form that is not editing refuses the keystroke.
+    /// A form that is not editing refuses the keystroke, and a refused keystroke
+    /// wakes nobody — nor does one that stages the text the field already holds,
+    /// which is what an input event carrying an unchanged value amounts to.
     ///
     /// # Panics
     /// If `key` names no field declared on this form.
     pub fn stage(&self, key: FieldKey, typed: impl Into<String>) {
         let live = self.live_untracked(key);
-        self.state.update(|s| s.stage(key, typed, &live));
+        let mut staged = false;
+        self.state.update_untracked(|s| staged = s.stage(key, typed, &live));
+        if staged {
+            self.state.notify();
+        }
     }
 }
 

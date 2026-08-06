@@ -104,12 +104,17 @@ impl FormState {
     /// rule is in the state, so a hand-written control that forgets to check
     /// [`editing`](Self::editing) cannot quietly accumulate staged text in a
     /// read-only form and then offer to save it.
-    pub fn stage(&mut self, key: FieldKey, typed: impl Into<String>, live: &str) {
+    ///
+    /// Returns whether anything moved, so a caller holding this in a signal can
+    /// leave its subscribers asleep through a refused keystroke and through one
+    /// that stages the text already there.
+    pub fn stage(&mut self, key: FieldKey, typed: impl Into<String>, live: &str) -> bool {
         if !self.editing() {
-            return;
+            return false;
         }
-        self.overlay.stage(key, typed, live);
-        self.error = None;
+        let staged = self.overlay.stage(key, typed, live);
+        let dismissed = self.error.take().is_some();
+        staged || dismissed
     }
 
     /// Dismiss the error without changing anything else.
@@ -283,13 +288,35 @@ mod tests {
     #[test]
     fn a_form_that_is_not_editing_refuses_keystrokes() {
         let mut displaying = FormState::new(FormMode::ReadWrite);
-        displaying.stage("topic", "hashing", "sorting");
+        assert!(!displaying.stage("topic", "hashing", "sorting"));
         assert_eq!(displaying.displayed("topic", "sorting"), "sorting");
         assert_eq!(displaying.pending("topic", "sorting"), None);
 
         let mut read_only = FormState::new(FormMode::Read);
-        read_only.stage("topic", "hashing", "sorting");
+        assert!(!read_only.stage("topic", "hashing", "sorting"));
         assert_eq!(read_only.pending("topic", "sorting"), None, "a read-only form can never offer a save");
+    }
+
+    #[test]
+    fn a_keystroke_that_changes_nothing_reports_no_change() {
+        // What the answer is for: a caller holding this in a signal notifies its
+        // subscribers on a true, and every field on the form re-renders. An
+        // input event carrying the value already staged must not cost that.
+        let mut state = editing_form();
+        assert!(state.stage("topic", "hashing", "sorting"), "the first keystroke stages something");
+        assert!(!state.stage("topic", "hashing", "sorting"), "the same text again");
+        assert!(state.stage("topic", "sorting", "sorting"), "typed back to the entity, so the entry goes");
+        assert!(!state.stage("topic", "sorting", "sorting"), "and there is nothing left to remove");
+    }
+
+    #[test]
+    fn a_keystroke_that_only_dismisses_the_error_still_counts_as_a_change() {
+        let mut state = editing_form();
+        state.stage("topic", "hashing", "sorting");
+        state.failed(a_failure());
+
+        assert!(state.stage("topic", "hashing", "sorting"), "the complaint came off the screen");
+        assert!(state.error().is_none());
     }
 
     #[test]
