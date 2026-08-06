@@ -146,6 +146,22 @@ impl<M: FormModel> StagedForm<M> {
     /// The effect reads every bound field, which is what subscribes it: an
     /// ankurah property read registers the entity's broadcast with the running
     /// Leptos scope, so any remote change to the entity re-runs this.
+    ///
+    /// This is the eager path, not the one correctness rests on. Leptos queues
+    /// effects, so it runs a tick after the entity signal moves; every path that
+    /// acts on the user's behalf brings the binding up to date from its own
+    /// reading first — see [`synchronize_binding`](Self::synchronize_binding).
+    /// What is left for this is the case where nobody acts: a remote writer
+    /// catching up with staged text, or a selection change the user does not
+    /// immediately type into.
+    ///
+    /// One tick of stale display is left to it deliberately. Between the signal
+    /// moving and this running, `displayed` and `is_dirty` still answer from the
+    /// previous entity's staged text laid over the new entity's live values, so
+    /// a field can show the old text for that tick. It is view-only — nothing
+    /// can be written in that window, because a save synchronizes first — and it
+    /// heals on the rebase below. Synchronizing from the display paths instead
+    /// would mean a render mutating the state it renders from.
     fn follow_entity(&self) {
         let form = *self;
         Effect::new(move |_| {
@@ -156,6 +172,16 @@ impl<M: FormModel> StagedForm<M> {
                 // entity returning would look to `rebase` like a form that never
                 // moved, and the stale text would win over the entity's own
                 // values for as long as the form lived.
+                //
+                // Edit mode stays on, and so do the controls, so a user can go on
+                // typing at a form with nothing behind it. That text stages
+                // against empty live values, shows as dirty, and is discarded
+                // when an entity arrives; it can never be written, because
+                // `has_dirty` is false with no entity and the save control is
+                // dead without it. Deliberate: closing that window would put the
+                // mode machine under the control of the binding, and the design
+                // keeps the two apart — mode answers what the user asked to do,
+                // the binding answers what the form is pointed at.
                 let mut unbound = false;
                 form.state.update_untracked(|s| unbound = s.unbind());
                 if unbound {
@@ -178,6 +204,49 @@ impl<M: FormModel> StagedForm<M> {
                 form.state.notify();
             }
         });
+    }
+
+    /// Bring the overlay's binding up to date with the entity signal, and hand
+    /// back what the signal says so the caller works from that same reading.
+    ///
+    /// Every path that acts on the user's behalf starts here, because the
+    /// effect above cannot be the point where the form and the entity agree: it
+    /// runs a tick late, and an action arriving inside that tick would read a
+    /// binding the signal has already left. A save would then send text staged
+    /// for the previous entity to the new one, and its completion would try to
+    /// acknowledge against an entity the overlay never recorded — retiring
+    /// nothing, or retiring an entry the user typed on the entity that replaced
+    /// it. Recording the move here, before the action reads anything else, is
+    /// what makes the target of the write, the text the snapshot carries and the
+    /// entity the overlay is on one consistent reading.
+    ///
+    /// Untracked, because the callers are event handlers and futures: they want
+    /// what the signal says now, and a subscription taken out from a keystroke
+    /// would re-run the handler's scope on every remote update.
+    ///
+    /// What this cannot see is a value the signal held only between two actions
+    /// and two effect runs — a host that empties the signal and refills it
+    /// within one tick leaves nothing for either reader to observe, and the form
+    /// stays where it was. Nothing else observed the gap either: no other entity
+    /// was on screen, and the text that survives it was typed for the entity it
+    /// lands on.
+    ///
+    /// Wakes subscribers only when the binding actually moved, the rule the
+    /// effect follows too — reading the signal must not re-render a form that is
+    /// already where the signal says it is.
+    fn synchronize_binding(&self) -> Option<M::View> {
+        let current = self.entity().get_untracked();
+        let mut moved = false;
+        self.state.update_untracked(|s| {
+            moved = match &current {
+                Some(view) => s.rebase(view.id()),
+                None => s.unbind(),
+            };
+        });
+        if moved {
+            self.state.notify();
+        }
+        current
     }
 
     // -- what the form is bound to ---------------------------------------------
@@ -221,10 +290,6 @@ impl<M: FormModel> StagedForm<M> {
             None => String::new(),
         }
     }
-
-    /// The same, without registering a dependency — for event handlers, which
-    /// want today's value and no subscription.
-    fn live_untracked(&self, key: FieldKey) -> String { untrack(|| self.live(key)) }
 
     // -- what a field shows ----------------------------------------------------
 
@@ -327,6 +392,13 @@ impl<M: FormModel> StagedForm<M> {
     /// transaction, so a form does not clobber a property some other writer
     /// changed while it was open.
     ///
+    /// Which entity is written is fixed when the call is made, not when the
+    /// transaction opens. The form reads its entity signal once at the top,
+    /// points the overlay at what it finds, and the dirty set, the transaction
+    /// and the acknowledgment all come from that one reading — so a save called
+    /// after the form was pointed somewhere else writes the entity it is on now,
+    /// and carries nothing that was typed into the one it left.
+    ///
     /// The controls stay live throughout: the user can keep typing into a field
     /// whose old text is mid-commit, and can point the form at another entity.
     /// Nothing typed that way is lost — the completion retires only the entries
@@ -352,10 +424,18 @@ impl<M: FormModel> StagedForm<M> {
     /// a consumer enabling `sandboxed-arenas` changes that contract, and this
     /// crate does not support it.
     pub async fn save(self) -> Result<(), SaveError> {
+        // Before anything is selected or begun: one reading of the entity
+        // signal, recorded on the overlay, and reused all the way down. What the
+        // transaction targets, what the snapshot carries and what the completion
+        // acknowledges against are the same entity because they come from here.
+        let view = self.synchronize_binding();
+        let target = view.as_ref().map(View::id);
         match self.state.try_update(FormState::begin_save) {
             Some(true) => {}
             // Deliberately not recorded on the form: the save already running
-            // owns the error slot, and this call changed nothing.
+            // owns the error slot, and this call started nothing of its own.
+            // The binding it just synchronized stays synchronized — that move
+            // is the signal's, not the refused save's.
             Some(false) => return Err(SaveError::plain(SaveErrorKind::Busy, "a save is already in flight")),
             // A disposed form is not a busy one. The message says which of the
             // two happened; the kind cannot, because naming it would mean a new
@@ -363,13 +443,13 @@ impl<M: FormModel> StagedForm<M> {
             // non-exhaustive enum for a case no caller can act on.
             None => return Err(SaveError::plain(SaveErrorKind::Busy, "this form has been disposed, so its state cannot be read")),
         }
-        match self.write().await {
+        match self.write(view).await {
             Ok(committed) => {
                 self.state.update(|s| s.saved(committed.entity, &committed.fields));
                 Ok(())
             }
             Err(error) => {
-                self.state.update(|s| s.failed(error.clone()));
+                self.state.update(|s| s.failed(target, error.clone()));
                 Err(error)
             }
         }
@@ -389,9 +469,15 @@ impl<M: FormModel> StagedForm<M> {
     /// Hands back what it wrote, and to which entity, so the completion can
     /// acknowledge exactly that and leave anything the user typed meanwhile
     /// alone.
-    async fn write(self) -> Result<Committed, SaveError> {
-        let (ctx, entity, fields) = self.binding.with_value(|b| (b.ctx.clone(), b.view, b.fields.clone()));
-        let Some(view) = entity.get_untracked() else {
+    ///
+    /// The entity arrives as an argument rather than being read from the signal
+    /// here: it is the same reading the save path already recorded on the
+    /// overlay, and a second read of a signal the host can set at any moment is
+    /// a second chance for the write's target and the overlay's binding to be
+    /// two different entities.
+    async fn write(self, view: Option<M::View>) -> Result<Committed, SaveError> {
+        let (ctx, fields) = self.binding.with_value(|b| (b.ctx.clone(), b.fields.clone()));
+        let Some(view) = view else {
             return Err(SaveError::plain(SaveErrorKind::NoEntity, "this form is not bound to an entity"));
         };
         let target = view.id();
@@ -428,16 +514,32 @@ impl<M: FormModel> StagedForm<M> {
     ///
     /// Typing a field back to what the entity already says removes the staged
     /// entry rather than storing a matching one, so the field resumes following
-    /// the entity and stops counting as dirty.
+    /// the entity and stops counting as dirty — except while a save is in
+    /// flight, where the entity's current value is the one the commit is about
+    /// to overwrite, and typing it back is a request to keep it rather than
+    /// agreement with the entity. The entry stays, and the next save puts it
+    /// back.
     ///
     /// A form that is not editing refuses the keystroke, and a refused keystroke
     /// wakes nobody — nor does one that stages the text the field already holds,
     /// which is what an input event carrying an unchanged value amounts to.
     ///
+    /// The keystroke is staged against the entity the signal names at the moment
+    /// it arrives: the binding is synchronized first, so text typed after the
+    /// form was pointed somewhere else lands on the entity the user is looking
+    /// at, and text typed into the previous one is discarded then and there
+    /// rather than a tick later, when the effect would have got to it.
+    ///
     /// # Panics
     /// If `key` names no field declared on this form.
     pub fn stage(&self, key: FieldKey, typed: impl Into<String>) {
-        let live = self.live_untracked(key);
+        // Looked up before the entity is consulted, so a misspelled key fails the
+        // same way whether or not the form has an entity bound.
+        let field = self.field(key);
+        // Untracked for the same reason the synchronization is: a keystroke
+        // wants today's value, and reading a property under a tracking scope
+        // would subscribe that scope to the entity.
+        let live = untrack(|| self.synchronize_binding().as_ref().map(|view| field.live(view)).unwrap_or_default());
         let mut staged = false;
         self.state.update_untracked(|s| staged = s.stage(key, typed, &live));
         if staged {

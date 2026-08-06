@@ -76,11 +76,44 @@ impl Overlay {
     /// Typing a field back to what the entity already says removes the entry
     /// rather than storing a matching one, so the field resumes tracking the
     /// entity live and stops counting as dirty.
+    ///
+    /// That rule reads `live` as settled, and it is not while a commit carrying
+    /// an earlier value is in flight: the entity is about to change out from
+    /// under the comparison. A form staging keystrokes across its own save keeps
+    /// the entry through that window instead, rather than dropping what the user
+    /// asked for last because it matched a value on its way out.
     pub fn stage(&mut self, key: FieldKey, typed: impl Into<String>, live: &str) -> bool {
         let typed = typed.into();
         if typed == live {
             return self.staged.remove(key).is_some();
         }
+        self.record(key, typed)
+    }
+
+    /// Record a keystroke made while a commit is in flight, keeping the entry
+    /// whatever the entity currently says.
+    ///
+    /// There is no live value to compare against here, which is the whole point:
+    /// the value the entity holds during a commit is the one that commit is
+    /// about to overwrite, so a user typing it back is not agreeing with the
+    /// entity — they are asking for the value the commit is about to take away,
+    /// and that is the newest thing they have said. Removing the entry on that
+    /// equality loses it outright: the commit lands, the entity takes the
+    /// committed text, and nothing is left to say the user wanted anything else.
+    /// Kept, the entry survives [`acknowledge`](Overlay::acknowledge) — which
+    /// retires only the snapshot's own text — reads dirty against the value the
+    /// commit installed, and the next save puts back what the user asked for.
+    ///
+    /// Returns whether the overlay changed. Unlike [`stage`](Overlay::stage), a
+    /// change here need not be visible yet: an entry holding what the entity
+    /// still says displays and reads clean exactly as no entry would, until the
+    /// commit lands and moves the live value out from under it.
+    pub(crate) fn stage_during_commit(&mut self, key: FieldKey, typed: impl Into<String>) -> bool { self.record(key, typed.into()) }
+
+    /// Put `typed` under `key`, answering whether that changed anything. Staging
+    /// the text a field already holds is what an input event carrying an
+    /// unchanged value amounts to, and it moves nothing.
+    fn record(&mut self, key: FieldKey, typed: String) -> bool {
         if self.staged.get(key).is_some_and(|already| *already == typed) {
             return false;
         }
@@ -114,7 +147,7 @@ impl Overlay {
     /// this from [`reconcile`](Overlay::reconcile): reconcile reads the entity,
     /// where an absent field genuinely holds empty text, and this reads a list
     /// of writes, where an absent field was simply not written.
-    pub fn acknowledge(&mut self, entity: EntityId, committed: &[(FieldKey, String)]) -> bool {
+    pub(crate) fn acknowledge(&mut self, entity: EntityId, committed: &[(FieldKey, String)]) -> bool {
         if self.entity != Some(entity) {
             return false;
         }
@@ -152,7 +185,7 @@ impl Overlay {
     /// of its own and shows up later, as the next `rebase` reporting a move,
     /// so counting it here would wake subscribers for a change nothing they
     /// can read has undergone.
-    pub fn unbind(&mut self) -> bool {
+    pub(crate) fn unbind(&mut self) -> bool {
         self.entity = None;
         let staged = !self.staged.is_empty();
         self.staged.clear();
@@ -195,6 +228,21 @@ mod tests {
         assert_eq!(overlay.staged("name"), None);
         assert!(!overlay.is_dirty("name", "Ada"));
         assert!(overlay.is_empty());
+    }
+
+    #[test]
+    fn typing_the_entity_value_back_during_a_commit_keeps_the_entry() {
+        // The entity says "Ada", a commit carrying "Grace" is on the wire, and
+        // the user types "Ada" back. The entry has to stay: "Ada" is what the
+        // commit is about to overwrite, so it is a request, not agreement.
+        let mut overlay = Overlay::new();
+        overlay.stage("name", "Grace", "Ada");
+
+        assert!(overlay.stage_during_commit("name", "Ada"));
+        assert_eq!(overlay.staged("name"), Some("Ada"));
+        assert!(!overlay.is_dirty("name", "Ada"), "showing and reading exactly as no entry would, for now");
+        assert!(overlay.is_dirty("name", "Grace"), "and dirty the moment the commit installs what it carried");
+        assert!(!overlay.stage_during_commit("name", "Ada"), "the same text again moves nothing");
     }
 
     #[test]

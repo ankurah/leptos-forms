@@ -37,11 +37,16 @@ edited on one cannot clobber the other four.
   to following the entity. Without this the stale entry would win over the
   *next* remote update.
 - Pointing a form at a different entity — or at no entity — discards text typed
-  into the previous one.
+  into the previous one. A keystroke and a save each read the entity signal when
+  they happen, so both act on what the form is pointed at then, rather than on
+  what the effect that watches the signal last caught up with.
 - Leaving edit mode discards staged text.
 - A save writes a snapshot of the dirty fields, and when it lands it retires
   only the entries still holding what it wrote, on the entity it wrote to.
-  Anything typed while the commit was in flight stays staged and stays dirty.
+  Anything typed while the commit was in flight stays staged — including text
+  matching what the entity says at that moment, because that is the value the
+  commit is about to overwrite, so typing it back is a request to keep it. It
+  reads dirty as soon as the commit lands, and the next save puts it back.
 - A form that is not editing refuses keystrokes outright.
 
 `FormMode` picks what a form allows: `Read` (display only), `ReadWrite` (display
@@ -312,7 +317,7 @@ wiring mistakes, and in a wasm build a panic takes the app down — but a silent
 blank field, or a save writing somewhere nobody asked it to, is worse to find,
 and the alternative needs a logging dependency to say anything at all.
 
-**Nothing tests the signal layer.** The rules underneath are covered — 63 unit
+**Nothing tests the signal layer.** The rules underneath are covered — 70 unit
 tests over the overlay, `FormState`, the mode machine, the error type and the
 property lenses — and the property dispatch is checked against a real derived
 model. The `StagedForm` wrapper around them is not: `stage`, `displayed`,
@@ -325,6 +330,13 @@ needs all of that again. It belongs in an integration suite alongside the
 consumer rather than in this crate's `cargo test`. What is pinned instead is
 every rule the wrapper delegates to, and `StagedForm::new`'s duplicate-key
 check, which runs before any signal is built.
+
+That includes the order the wrapper calls those rules in. `stage` and `save`
+read the entity signal and rebase the overlay before they stage or select
+anything, which is what stops a save from carrying one entity's text to
+another; the state tests pin every consequence of that order, as sequences of
+`FormState` calls, but nothing here checks that `StagedForm` actually makes the
+calls in it. A host test would.
 
 **The form-level edit trigger has to be wired by hand.** `EditTrigger::Form`
 means "clicking anywhere in the form starts editing", but this crate renders no

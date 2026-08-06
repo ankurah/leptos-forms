@@ -17,9 +17,7 @@
 //! `StagedForm`'s signals; see the README's rough edges.
 
 use ankurah::{Context, Model};
-use ankurah_leptos_forms::{
-    CancelButton, FieldKey, FieldText, FormMode, FormState, SaveButton, StagedForm, TextField, TextInput, TextProperty,
-};
+use ankurah_leptos_forms::{CancelButton, FieldText, SaveButton, StagedForm, TextField, TextInput, TextProperty};
 use leptos::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -60,31 +58,18 @@ fn a_field_binds_the_same_way_to_a_text_crdt_and_to_either_register() {
     assert_eq!(keys, ["name", "topic", "slug"]);
 }
 
-#[test]
-fn a_save_writes_the_dirty_fields_in_the_order_they_were_declared() {
-    // `pending_writes` is the whole selection a save makes: it is handed every
-    // declared field's live value in declaration order, and answers with the
-    // subset to write, in that order. Staging in a different order than the
-    // fields were declared must not reorder the writes, and a field nobody typed
-    // into must not appear at all.
-    let live: Vec<(FieldKey, String)> = room_fields().iter().map(|field| (field.key(), String::new())).collect();
-
-    let mut state = FormState::new(FormMode::Write);
-    state.stage("slug", "rooms-general", "");
-    state.stage("name", "General", "");
-
-    let written = state.pending_writes(&live);
-    assert_eq!(written, vec![("name", "General".to_owned()), ("slug", "rooms-general".to_owned())]);
-}
-
-/// The README's example, compiled.
+/// A copy of the README's example, compiled.
 ///
 /// Never called — building a form allocates in the Leptos arena and installs an
 /// effect, so running it needs a reactive owner this test has no reason to start.
-/// Compiling it is what is wanted: it proves the public API is usable exactly as
-/// documented, that a component accepts the form by value in as many places as a
-/// view needs, and that naming the model once lets every field's closures infer.
-/// If the README drifts from what the crate offers, this stops building.
+/// Compiling it is what is wanted: it pins the API shapes this usage rests on —
+/// that a component accepts the form by value in as many places as a view needs,
+/// and that naming the model once lets every field's closures infer — so the
+/// crate cannot change out from under them without a build failure here.
+///
+/// What it does not do is check the README. The copy is transcribed by hand and
+/// nothing ties the two, so the README can drift from this and this will still
+/// build; only a person editing one and then the other keeps them in step.
 #[allow(dead_code)]
 fn readme_example(ctx: Context, room: RwSignal<Option<RoomView>>) -> impl IntoView {
     let form = StagedForm::new(
