@@ -197,7 +197,7 @@ fn focus_when_editing<M, E>(form: StagedForm<M>, node: NodeRef<E>) -> impl Fn() 
 where
     M: FormModel,
     E: leptos::html::ElementType + 'static,
-    E::Output: leptos::wasm_bindgen::JsCast + AsRef<web_sys::HtmlElement> + Clone + 'static,
+    E::Output: leptos::wasm_bindgen::JsCast + AsRef<leptos::web_sys::HtmlElement> + Clone + 'static,
 {
     let wants_focus = RwSignal::new(false);
 
@@ -206,7 +206,7 @@ where
             return;
         }
         if let Some(element) = node.get() {
-            let element: &web_sys::HtmlElement = element.as_ref();
+            let element: &leptos::web_sys::HtmlElement = element.as_ref();
             let _ = element.focus();
             wants_focus.set(false);
         }

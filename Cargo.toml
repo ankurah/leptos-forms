@@ -13,12 +13,11 @@ publish = false
 # `=0.9.0` from crates.io. See README "Dependency choices".
 ankurah = { version = "=0.9.0" }
 ankurah-signals = { version = "=0.9.0", features = ["reactive-graph"] }
+# `HtmlElement::focus` and `JsCast`, the only two browser calls here, come
+# through leptos's own re-exports (`leptos::web_sys`, `leptos::wasm_bindgen`),
+# so nothing has to keep a second version range in step with the wasm-bindgen
+# family the consumers pin exactly.
 leptos = { version = "0.8.12" }
-# Only for `HtmlElement::focus`, so clicking a field to start editing also puts
-# the cursor in it. Deliberately an unpinned minor range: the consumers pin the
-# wasm-bindgen family exactly (ankurah-signals 0.9.0 breaks on newer ones), and
-# Cargo unifies this to whatever they chose.
-web-sys = { version = "0.3", features = ["HtmlElement"] }
 
 # What wasm needs on top of the above, all of it matching what both consumers
 # already declare — so none of it changes how the crate builds inside them.

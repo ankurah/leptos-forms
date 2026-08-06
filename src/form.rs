@@ -104,8 +104,10 @@ impl<M: FormModel> StagedForm<M> {
     /// them.
     ///
     /// # Panics
-    /// If two fields are declared under one key. See
-    /// [`reject_duplicate_keys`].
+    /// If two fields are declared under one key, naming the key. A component
+    /// asking for that key can only reach the first binding, while a save puts
+    /// the one value the user typed through both write closures, onto two
+    /// different properties — so the form refuses to be built.
     pub fn new(ctx: Context, view: Signal<Option<M::View>>, fields: impl IntoIterator<Item = TextField<M>>) -> Self {
         let fields: Vec<TextField<M>> = fields.into_iter().collect();
         reject_duplicate_keys(&fields.iter().map(TextField::key).collect::<Vec<_>>());
@@ -328,7 +330,12 @@ impl<M: FormModel> StagedForm<M> {
     /// it carried them to.
     ///
     /// Awaitable, so a caller can act on the result — navigate away, close a
-    /// dialog. [`submit`](Self::submit) is the fire-and-forget version.
+    /// dialog. [`submit`](Self::submit) is the fire-and-forget version, and
+    /// spawns this with `leptos::task::spawn_local`. A caller spawning it
+    /// itself should use the same one: it hands the future to whatever executor
+    /// the app installed, where `wasm_bindgen_futures::spawn_local` goes around
+    /// that executor and exists only on wasm, so a form driven that way stops
+    /// compiling for the host target this crate's own tests run on.
     pub async fn save(self) -> Result<(), SaveError> {
         match self.state.try_update(FormState::begin_save) {
             Some(true) => {}

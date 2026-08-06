@@ -133,7 +133,6 @@ Published crates from crates.io, not path dependencies:
 ankurah = "=0.9.0"
 ankurah-signals = { version = "=0.9.0", features = ["reactive-graph"] }
 leptos = "0.8.12"
-web-sys = { version = "0.3", features = ["HtmlElement"] }
 ```
 
 Both target consumers — `community/leptos-app` and `ankurah-leptos-template` —
@@ -143,11 +142,13 @@ their lock files. It also lets the crate build and test standalone on the host
 target, with no ankurah checkout nearby and no browser: the whole rules layer is
 plain Rust, so `cargo test` exercises it directly.
 
-`web-sys` is here for one call, `HtmlElement::focus`, so that clicking a field
-to start editing also puts the cursor in it. Its version range is deliberately
-loose where the others are pinned: the consumers pin the whole wasm-bindgen
-family exactly, because `ankurah-signals` 0.9.0 breaks on newer ones, and Cargo
-unifies this to whatever they chose.
+There is no direct `web-sys` dependency. The two browser calls here —
+`HtmlElement::focus`, so that clicking a field to start editing also puts the
+cursor in it, and the `JsCast` that reaches the element — come through leptos's
+own re-exports, `leptos::web_sys` and `leptos::wasm_bindgen`. That keeps this
+crate out of the wasm-bindgen version question entirely: the consumers pin that
+whole family exactly, because `ankurah-signals` 0.9.0 breaks on newer ones, and
+whatever they pinned is what leptos hands us.
 
 Both build targets are checked:
 
