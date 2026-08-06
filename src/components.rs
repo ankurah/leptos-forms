@@ -38,17 +38,26 @@ use crate::overlay::FieldKey;
 /// original writes `data-dirty={dirty || undefined}`.
 fn flag(on: bool) -> Option<&'static str> { on.then_some("") }
 
-/// While the form is displaying rather than editing, let clicks through to the
-/// wrapper so click-to-edit works, and keep the pointer looking like text rather
-/// than a disabled control.
-fn view_mode_style(editing: bool) -> Option<&'static str> { (!editing).then_some("cursor: inherit; pointer-events: none") }
-
 /// Whether clicking *this control* would start editing — the form must be able
 /// to start, and its trigger must be one that reacts to a click on a field.
 /// Under [`EditTrigger::Explicit`](crate::EditTrigger::Explicit) it never is, and
 /// a stylesheet must not draw the field as clickable.
 fn clicking_here_would_edit<M: FormModel>(form: StagedForm<M>) -> bool {
     form.can_start_editing() && form.edit_trigger().field_click_starts_editing()
+}
+
+/// Where a click on the disabled control would start editing, let it through to
+/// the wrapper that handles it, and keep the pointer looking like text rather
+/// than like a refusal.
+///
+/// This asks the same question `data-can-edit` is drawn from, not "is the form
+/// editing": a read-only form is not editing either, and neither is one whose
+/// trigger is [`EditTrigger::Explicit`](crate::EditTrigger::Explicit), and
+/// dressing up their controls as clickable would advertise a gesture that does
+/// nothing. Those keep the browser's disabled cursor, which is the truth about
+/// them.
+fn view_mode_style<M: FormModel>(form: StagedForm<M>) -> Option<&'static str> {
+    clicking_here_would_edit(form).then_some("cursor: inherit; pointer-events: none")
 }
 
 /// A single-line input bound to one field of a form.
@@ -109,7 +118,7 @@ where
                 prop:value=move || form.displayed(field)
                 placeholder=placeholder.unwrap_or_default()
                 disabled=move || !form.editing()
-                style=move || view_mode_style(form.editing())
+                style=move || view_mode_style(form)
                 data-dirty=move || flag(form.is_dirty(field))
                 data-error=move || flag(form.field_failed(field))
                 aria-invalid=move || flag(form.field_failed(field))
@@ -167,7 +176,7 @@ where
                 prop:value=move || form.displayed(field)
                 placeholder=placeholder.unwrap_or_default()
                 disabled=move || !form.editing()
-                style=move || view_mode_style(form.editing())
+                style=move || view_mode_style(form)
                 data-dirty=move || flag(form.is_dirty(field))
                 data-error=move || flag(form.field_failed(field))
                 aria-invalid=move || flag(form.field_failed(field))
