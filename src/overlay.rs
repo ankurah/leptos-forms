@@ -122,8 +122,11 @@ impl Overlay {
     /// over the next writer who changes that field — hiding the new value and
     /// handing the next save text the user never meant to put there. So the
     /// failure completion carries the entity's live text and reconciles, which
-    /// drops exactly these entries. Nothing recorded through this call outlives
-    /// a save that turned out to write nothing.
+    /// drops exactly these entries. Nothing recorded through this call that
+    /// MATCHES the live value outlives a save that turned out to write nothing
+    /// — text that still differs stays, for the user to fix and retry: the
+    /// field already holds what the dropped entries asked for, and the kept
+    /// ones are the asks the entity has not met.
     pub(crate) fn stage_during_commit(&mut self, key: FieldKey, typed: impl Into<String>) -> bool { self.record(key, typed.into()) }
 
     /// Put `typed` under `key`, answering whether that changed anything. Staging
