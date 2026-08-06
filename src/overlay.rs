@@ -100,16 +100,19 @@ impl Overlay {
 
     /// Point the overlay at an entity, discarding text typed into a different one.
     ///
-    /// Returns whether anything was discarded. Re-pointing at the same entity
-    /// leaves the staged text alone.
+    /// Returns whether the overlay moved to a different entity — not whether
+    /// keystrokes happened to be discarded. Those are not the same question, and
+    /// the caller is asking the first one: what it keeps per entity is more than
+    /// the staged text, and a form whose overlay was empty has still left the
+    /// entity that its error message was about. Re-pointing at the same entity
+    /// moves nothing and leaves the staged text alone.
     pub fn rebase(&mut self, entity: EntityId) -> bool {
         if self.entity == Some(entity) {
             return false;
         }
         self.entity = Some(entity);
-        let had = !self.staged.is_empty();
         self.staged.clear();
-        had
+        true
     }
 
     /// Discard every keystroke, staying pointed at the same entity.
@@ -215,13 +218,23 @@ mod tests {
     fn rebasing_onto_another_entity_discards_staged_text() {
         let (first, second) = (EntityId::new(), EntityId::new());
         let mut overlay = Overlay::new();
-
-        assert!(!overlay.rebase(first), "nothing staged yet, so nothing discarded");
+        overlay.rebase(first);
         overlay.stage("name", "Grace", "Ada");
 
         assert!(overlay.rebase(second));
         assert!(overlay.is_empty());
         assert_eq!(overlay.entity(), Some(second));
+    }
+
+    #[test]
+    fn rebasing_reports_the_move_even_when_there_was_nothing_to_discard() {
+        // The answer is about the entity, not about the keystrokes: a caller
+        // drops everything it holds per entity on a true, and an error message
+        // belongs to the entity it was raised against whether or not the user
+        // had typed anything.
+        let mut overlay = Overlay::new();
+        assert!(overlay.rebase(EntityId::new()), "binding for the first time is a move");
+        assert!(overlay.rebase(EntityId::new()), "and so is moving on with an empty overlay");
     }
 
     #[test]

@@ -102,9 +102,13 @@ impl FormState {
 
     // -- what the entity does --------------------------------------------------
 
-    /// Point the form at an entity, discarding text typed into a different one.
+    /// Point the form at an entity, discarding text typed into a different one
+    /// and the failure that was raised against it.
     ///
-    /// Returns whether anything was discarded.
+    /// Returns whether the form moved. The error goes on every move, empty
+    /// overlay included: a complaint about a save that did not land belongs to
+    /// the entity it was attempted on, and leaving that entity behind must not
+    /// leave the complaint on screen over a different one.
     pub fn rebase(&mut self, entity: EntityId) -> bool {
         if !self.overlay.rebase(entity) {
             return false;
@@ -378,6 +382,18 @@ mod tests {
         assert!(state.rebase(second));
         assert_eq!(state.displayed("topic", "sorting"), "sorting");
         assert!(state.error().is_none(), "the failure belonged to the entity we left");
+    }
+
+    #[test]
+    fn a_failure_does_not_follow_the_form_onto_the_next_entity() {
+        // An always-editing form whose save failed, whose staged text the remote
+        // then caught up with: the overlay is empty, and the complaint is still
+        // about the entity the form is now leaving.
+        let mut state = FormState::new(FormMode::Write);
+        state.failed(a_failure());
+
+        assert!(state.rebase(EntityId::new()), "the form moved, empty overlay or not");
+        assert!(state.error().is_none());
     }
 
     #[test]
