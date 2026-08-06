@@ -37,6 +37,21 @@ struct Committed {
     fields: Vec<(FieldKey, String)>,
 }
 
+/// Refuse a field list that names one key twice.
+///
+/// Two bindings under one key are not two fields. A component asking for the key
+/// is handed the first binding and can only ever show and stage that one, while
+/// a save walks the whole list and puts the single typed value through every
+/// duplicate's write closure — so one thing the user typed lands on two
+/// different properties. Nothing downstream can tell that apart from a binding
+/// somebody meant, so the form refuses to exist, in the same way and for the
+/// same reason as naming a field that was never declared.
+fn reject_duplicate_keys(keys: &[FieldKey]) {
+    for (position, key) in keys.iter().enumerate() {
+        assert!(!keys[..position].contains(key), "this form declares `{key}` twice — every field key must name one property");
+    }
+}
+
 /// A form over one ankurah entity, staging edits until the user saves.
 ///
 /// This exists so a Leptos app can let the user type into an entity without
@@ -87,9 +102,16 @@ impl<M: FormModel> StagedForm<M> {
     /// Defaults to [`FormMode::ReadWrite`] and [`EditTrigger::Field`]; use
     /// [`with_mode`](Self::with_mode) and [`with_edit_trigger`](Self::with_edit_trigger) to change
     /// them.
+    ///
+    /// # Panics
+    /// If two fields are declared under one key. See
+    /// [`reject_duplicate_keys`].
     pub fn new(ctx: Context, view: Signal<Option<M::View>>, fields: impl IntoIterator<Item = TextField<M>>) -> Self {
+        let fields: Vec<TextField<M>> = fields.into_iter().collect();
+        reject_duplicate_keys(&fields.iter().map(TextField::key).collect::<Vec<_>>());
+
         let form = Self {
-            binding: StoredValue::new(Binding { ctx, view, fields: fields.into_iter().collect(), trigger: EditTrigger::Field }),
+            binding: StoredValue::new(Binding { ctx, view, fields, trigger: EditTrigger::Field }),
             state: RwSignal::new(FormState::new(FormMode::ReadWrite)),
         };
         form.follow_entity();
@@ -168,7 +190,7 @@ impl<M: FormModel> StagedForm<M> {
     /// # Panics
     /// If no field with that key was declared, which is a wiring mistake: the
     /// key in a component does not match any key in the list passed to
-    /// [`new`](Self::new). It fails on the first render, every time.
+    /// [`new`](Self::new).
     fn field(&self, key: FieldKey) -> TextField<M> {
         self.binding
             .with_value(|b| b.fields.iter().find(|f| f.key() == key).cloned())
@@ -181,10 +203,15 @@ impl<M: FormModel> StagedForm<M> {
     /// caller inside a view re-renders when the entity changes.
     ///
     /// # Panics
-    /// If `key` names no field declared on this form.
+    /// If `key` names no field declared on this form. The binding is looked up
+    /// before the entity is consulted, so a misspelled key fails on the first
+    /// render whether or not the form has an entity yet — a form still waiting
+    /// for one would otherwise render the mistake quietly and only panic later,
+    /// when the entity arrives.
     pub fn live(&self, key: FieldKey) -> String {
+        let field = self.field(key);
         match self.entity().get() {
-            Some(view) => self.field(key).live(&view),
+            Some(view) => field.live(&view),
             None => String::new(),
         }
     }
@@ -382,4 +409,18 @@ impl<M: FormModel> StagedForm<M> {
         let live = self.live_untracked(key);
         self.state.update(|s| s.stage(key, typed, &live));
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The check `new` runs before it builds anything, which is why it can be
+    /// exercised without a context, an entity or a reactive owner.
+    #[test]
+    fn a_list_of_distinct_keys_is_accepted() { reject_duplicate_keys(&["name", "topic", "slug"]); }
+
+    #[test]
+    #[should_panic(expected = "this form declares `topic` twice")]
+    fn a_key_declared_twice_is_refused() { reject_duplicate_keys(&["name", "topic", "slug", "topic"]); }
 }
