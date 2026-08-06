@@ -160,11 +160,13 @@ Published crates from crates.io, not path dependencies:
 ankurah = "=0.9.0"
 ankurah-signals = { version = "=0.9.0", features = ["reactive-graph"] }
 leptos = "0.8.12"
+web-sys = { version = "0.3", features = ["HtmlElement"] }
 ```
 
 Both target consumers — `community/leptos-app` and `ankurah-leptos-template` —
-declare the same two, so matching them is what makes this crate droppable into
-either without disturbing their lock files. It also lets the crate build and
+declare the same ankurah pair and the same leptos range, so matching them is
+what makes this crate droppable into either without disturbing their lock
+files. It also lets the crate build and
 test standalone on the host target, with no ankurah checkout nearby and no
 browser: the whole rules layer is plain Rust, so `cargo test` exercises it
 directly.
@@ -177,13 +179,29 @@ compiles against 0.8.20, not against what the consumer builds. Keep the source
 compilable against 0.8.12, the floor both sides declare: nothing here may depend
 on a leptos API added after it.
 
-There is no direct `web-sys` dependency. The two browser calls here —
-`HtmlElement::focus`, so that clicking a field to start editing also puts the
-cursor in it, and the `JsCast` that reaches the element — come through leptos's
-own re-exports, `leptos::web_sys` and `leptos::wasm_bindgen`. That keeps this
-crate out of the wasm-bindgen version question entirely: the consumers pin that
-whole family exactly, because `ankurah-signals` 0.9.0 breaks on newer ones, and
-whatever they pinned is what leptos hands us.
+`web-sys = { version = "0.3", features = ["HtmlElement"] }` is declared
+directly, for the one browser call here: `HtmlElement::focus`, so that clicking
+a field to start editing also puts the cursor in it. Leptos re-exports web-sys,
+and this crate reached it that way for a while, but a re-export is not a
+supported surface — upstream publishes it for its own macros to expand into,
+not as an API downstream crates should depend on, and it can move without that
+being a breaking change to anything leptos promised. Two independent reviews
+asked for the direct dependency; this is it.
+
+Declaring it costs nothing in version management, which was the original reason
+for going through the re-export. The range is a loose `0.3`, so Cargo unifies it
+with whatever web-sys the consumer's lock already resolved — and the consumers
+pin the wasm-bindgen family exactly, because `ankurah-signals` 0.9.0 breaks on
+newer ones, so what they pinned is still what this crate compiles against. Two
+web-sys copies would break the build rather than pass silently: the bound says
+leptos's own `NodeRef` output implements `AsRef<web_sys::HtmlElement>`, and a
+type from a second copy of web-sys is a different type. All 0.3.x are
+semver-compatible, so Cargo resolves one.
+
+The `JsCast` bound two lines away still reads `leptos::wasm_bindgen::JsCast`,
+and this round left it alone. It is the same question with a different answer to
+weigh — a second copy of wasm-bindgen would make it a different trait — and
+nothing forced it, so it was not reopened.
 
 Both build targets are checked:
 
@@ -322,7 +340,7 @@ wiring mistakes, and in a wasm build a panic takes the app down — but a silent
 blank field, or a save writing somewhere nobody asked it to, is worse to find,
 and the alternative needs a logging dependency to say anything at all.
 
-**Nothing tests the signal layer.** The rules underneath are covered — 74 unit
+**Nothing tests the signal layer.** The rules underneath are covered — 75 unit
 tests over the overlay, `FormState`, the mode machine, the error type and the
 property lenses — and the property dispatch is checked against a real derived
 model. The `StagedForm` wrapper around them is not: `stage`, `displayed`,

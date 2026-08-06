@@ -222,6 +222,17 @@ impl FormState {
     /// form from showing itself dirty for the moment between the commit landing
     /// and the entity echoing it back.
     ///
+    /// `live` is every bound field's text as the entity reads it now, and this
+    /// completion reconciles against it for the same reason the failure one
+    /// does: an entry recorded mid-flight for a field the commit DID NOT write
+    /// can match the entity, and `acknowledge` cannot retire it — its key is
+    /// absent from `committed`. Left behind, it would hold the overlay
+    /// non-empty past a clean save (stranding the form in edit mode), and a
+    /// remote write landing before the effect's next reconcile would turn it
+    /// dormant-stale — displayed over the newcomer and carried by the next
+    /// save. Reconciling here, with the completion's own reading, closes both
+    /// in the same frame that judged the save.
+    ///
     /// A read-write form goes back to display only if nothing survived. Text the
     /// user typed during the save is an edit still in progress, and dropping out
     /// of edit mode would discard it.
@@ -234,10 +245,11 @@ impl FormState {
     /// completion does are gated the same way: the retirement above leaves an
     /// entity it was not written to alone, and [`failed`](Self::failed) attaches
     /// nothing to a binding its save does not belong to.
-    pub fn saved(&mut self, entity: EntityId, committed: &[(FieldKey, String)]) {
+    pub fn saved(&mut self, entity: EntityId, committed: &[(FieldKey, String)], live: &[(FieldKey, String)]) {
         self.saving = false;
         self.error = None;
         self.overlay.acknowledge(entity, committed);
+        self.reconcile(live);
         if self.overlay.entity() == Some(entity) && self.overlay.is_empty() {
             self.mode.stop();
         }
@@ -510,7 +522,7 @@ mod tests {
         state.stage("topic", "hashing", "sorting");
         state.begin_save();
         let committed = state.pending_writes(&live(&[("topic", "sorting")]));
-        state.saved(entity, &committed);
+        state.saved(entity, &committed, &live(&[("topic", "hashing")]));
 
         assert!(!state.editing(), "the save acknowledged and the form returned to display");
         assert_eq!(state.pending("topic", "sorting"), None, "nothing left to write");
@@ -521,12 +533,14 @@ mod tests {
         let entity = EntityId::new();
         let (mut state, committed) = saving_form(entity);
 
-        state.saved(entity, &committed);
+        state.saved(entity, &committed, &live(&[("topic", "hashing")]));
 
         assert!(!state.saving());
         assert!(!state.editing());
-        // The commit has not echoed back yet, so the entity still reads
-        // "sorting" — and the form must not claim to be dirty over it.
+        // Asked with the pre-commit value, as a reader that has not seen the
+        // write yet would ask: the entry is retired, so the field reads clean
+        // whatever value it is compared against, and the form cannot claim to be
+        // dirty over text it just committed.
         assert!(!state.is_dirty("topic", "sorting"));
         assert_eq!(state.pending("topic", "sorting"), None);
     }
@@ -539,7 +553,7 @@ mod tests {
         state.stage("topic", "hashing", "sorting");
         state.begin_save();
 
-        state.saved(entity, &[("topic", "hashing".to_owned())]);
+        state.saved(entity, &[("topic", "hashing".to_owned())], &live(&[("topic", "hashing")]));
 
         assert!(state.editing());
         assert!(!state.is_dirty("topic", "sorting"));
@@ -554,7 +568,7 @@ mod tests {
         let (mut state, committed) = saving_form(entity);
         state.stage("topic", "collation", "sorting");
 
-        state.saved(entity, &committed);
+        state.saved(entity, &committed, &live(&[("topic", "hashing")]));
 
         assert_eq!(state.displayed("topic", "sorting"), "collation");
         assert_eq!(state.pending("topic", "sorting"), Some("collation"), "the next save carries it");
@@ -576,7 +590,7 @@ mod tests {
 
         state.stage("topic", "sorting", "sorting");
 
-        state.saved(entity, &committed);
+        state.saved(entity, &committed, &live(&[("topic", "hashing")]));
 
         // The commit installed "hashing", so what was kept now differs from it.
         assert_eq!(state.displayed("topic", "hashing"), "sorting");
@@ -592,7 +606,7 @@ mod tests {
         state.rebase(second);
         state.stage("topic", "collation", "sorting");
 
-        state.saved(first, &committed);
+        state.saved(first, &committed, &live(&[("topic", "sorting")]));
 
         assert_eq!(state.pending("topic", "sorting"), Some("collation"), "typed into the second entity, and never written");
         assert!(state.editing());
@@ -624,7 +638,7 @@ mod tests {
         let written = state.pending_writes(&live(&[("topic", "general")]));
 
         assert!(written.is_empty(), "nothing typed into the first entity may reach the second");
-        state.saved(second, &written);
+        state.saved(second, &written, &live(&[("topic", "general")]));
         assert_eq!(state.displayed("topic", "general"), "general", "the second entity shows its own value");
     }
 
@@ -634,15 +648,19 @@ mod tests {
 
         // With no binding recorded, the acknowledgment has nothing to match
         // against — which is what a commit landing before the reconcile effect's
-        // first run used to find. It retires nothing, the form stays in edit
-        // mode with its text reading as pending, and the rebase that eventually
-        // arrives clears that text without ending the edit.
+        // first run used to find. Retirement is what ends an edit: the mode exit
+        // asks whether the form is still on the entity that was written, and an
+        // overlay with no entity recorded cannot answer yes, so the save
+        // finishes and leaves the form in edit mode waiting for a gesture that
+        // is not coming. The staged text itself no longer survives this — the
+        // completion reconciles against the entity, which holds the committed
+        // value by then — but a cleared field is not a finished save.
         let mut unrecorded = editing_form();
         unrecorded.stage("topic", "hashing", "sorting");
         unrecorded.begin_save();
         let committed = unrecorded.pending_writes(&live(&[("topic", "sorting")]));
-        unrecorded.saved(entity, &committed);
-        assert_eq!(unrecorded.pending("topic", "sorting"), Some("hashing"), "nothing was retired");
+        unrecorded.saved(entity, &committed, &live(&[("topic", "hashing")]));
+        assert_eq!(unrecorded.pending("topic", "hashing"), None, "cleared by the reconcile, not by any acknowledgment");
         assert!(unrecorded.editing(), "and the form never left edit mode");
 
         // The action records the binding itself, so the same commit lands on an
@@ -653,7 +671,7 @@ mod tests {
         recorded.stage("topic", "hashing", "sorting");
         recorded.begin_save();
         let committed = recorded.pending_writes(&live(&[("topic", "sorting")]));
-        recorded.saved(entity, &committed);
+        recorded.saved(entity, &committed, &live(&[("topic", "hashing")]));
         assert_eq!(recorded.pending("topic", "sorting"), None, "the text the commit carried, retired");
         assert!(!recorded.editing(), "and the form returned to display");
     }
@@ -673,7 +691,7 @@ mod tests {
         state.rebase(second);
         state.stage("topic", "hashing", "general");
 
-        state.saved(first, &committed);
+        state.saved(first, &committed, &live(&[("topic", "general")]));
 
         assert_eq!(state.pending("topic", "general"), Some("hashing"), "typed into the second entity, and never written");
         assert!(state.editing(), "the edit on the second entity is still in progress");
@@ -697,7 +715,7 @@ mod tests {
         let (mut state, committed) = saving_form(first);
         state.rebase(second);
 
-        state.saved(first, &committed);
+        state.saved(first, &committed, &live(&[("topic", "sorting")]));
 
         assert!(state.editing(), "the edit on the second entity is the user's, not the save's");
         assert_eq!(state.pending("topic", "sorting"), None, "and the second entity's overlay is untouched");
@@ -756,7 +774,7 @@ mod tests {
         state.rebase(entity);
         state.begin_save();
 
-        state.saved(entity, &[]);
+        state.saved(entity, &[], &live(&[("topic", "sorting")]));
 
         assert!(!state.saving());
         assert!(!state.editing());
@@ -776,6 +794,29 @@ mod tests {
         assert!(state.editing(), "the user is still mid-edit");
         assert_eq!(state.pending("topic", "sorting"), Some("hashing"));
         assert_eq!(state.error().map(SaveError::message), Some("peer rejected transaction"));
+    }
+
+    #[test]
+    fn a_landed_save_drops_text_the_entity_already_holds() {
+        // The commit carries `topic`. While it is in flight the user types into
+        // `name` the value the entity already holds there, and that entry is
+        // kept — a keystroke during a commit is not measured against a value the
+        // commit may be about to change. This commit did not change it: `name`
+        // has no key in the snapshot, so the acknowledgment cannot retire the
+        // entry, and only a reconcile against the entity as it reads now can.
+        // Left behind, it would hold the overlay non-empty past a clean save —
+        // the form stranded in edit mode — and one remote write away from
+        // displaying text nobody can see over the value that arrived.
+        let entity = EntityId::new();
+        let (mut state, committed) = saving_form(entity);
+        state.stage("name", "general", "general");
+
+        state.saved(entity, &committed, &live(&[("topic", "hashing"), ("name", "general")]));
+
+        assert_eq!(state.pending("name", "general"), None, "the entity already holds it, so there is nothing to ask for");
+        assert_eq!(state.pending("topic", "hashing"), None, "and the commit's own text was retired");
+        assert_eq!(state.displayed("name", "algorithms"), "algorithms", "so the next writer's value shows through");
+        assert!(!state.editing(), "nothing survived the save, so the form returned to display");
     }
 
     #[test]

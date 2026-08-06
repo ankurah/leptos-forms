@@ -471,8 +471,15 @@ impl<M: FormModel> StagedForm<M> {
         // when the commit resolves, and the save task can win.
         match self.write(view).await {
             Ok(committed) => {
-                self.synchronize_binding();
-                self.state.update(|s| s.saved(committed.entity, &committed.fields));
+                // The success completion carries live text for the same reason
+                // the failure one does: an entry staged mid-flight for a field
+                // the commit did not write has no key in `committed`, so the
+                // acknowledgment cannot retire it — only a reconcile against
+                // the entity as it reads now can, and waiting for the effect's
+                // would leave the overlay non-empty past a clean save and one
+                // remote write away from going dormant-stale.
+                let live = self.synchronize_binding().as_ref().map(|view| self.live_fields(view)).unwrap_or_default();
+                self.state.update(|s| s.saved(committed.entity, &committed.fields, &live));
                 Ok(())
             }
             Err(error) => {
