@@ -13,8 +13,9 @@
 //! out the same way. Instead each control carries the same data attributes the
 //! React original used, so a stylesheet drives the whole thing:
 //!
-//! - `data-field="<key>"` and `data-field-type` (`text`, `textarea`) on the
-//!   wrapper
+//! - `data-field="<key>"` on the wrapper, and `data-field-type` — whatever
+//!   `input_type` was given, defaulting to `text`, and always `textarea` on a
+//!   [`TextArea`]
 //! - `data-editing` on the wrapper, when the form is in edit mode
 //! - `data-dirty` on the wrapper, the label and the control, when this field
 //!   would be written by a save
@@ -26,6 +27,12 @@
 //! Each is present-or-absent, never `="false"`, so `[data-dirty]` selects. No
 //! class is added to anything, so a stylesheet's own classes are the only ones
 //! present.
+//!
+//! That is the whole set, and three of React's are missing: `data-editing` on
+//! the control itself (it is on the wrapper only), `data-has-icon` (no icons are
+//! rendered), and the `emptyText` rendering that replaces a display-mode control
+//! with a `<span data-field-empty>`. See the README for what a ported stylesheet
+//! has to do about each.
 
 use leptos::prelude::*;
 
@@ -72,7 +79,7 @@ fn view_mode_style<M: FormModel>(form: StagedForm<M>) -> Option<&'static str> {
 ///
 /// # Panics
 /// If `field` names no field declared on the form — a wiring mistake that shows
-/// up on the first render.
+/// up on the first render, with or without an entity bound.
 #[component]
 pub fn TextInput<M>(
     /// The form this field belongs to.

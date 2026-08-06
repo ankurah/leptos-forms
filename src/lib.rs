@@ -24,9 +24,11 @@
 //!   entity. Only dirty fields are written on save.
 //! - When the entity catches up with staged text — the save landed, or another
 //!   writer typed the same thing — that entry is dropped, and the field goes
-//!   back to following the entity.
-//! - Pointing a form at a different entity discards text typed into the previous
-//!   one.
+//!   back to following the entity. A save retires the entries whose text it
+//!   committed, and leaves anything the user typed while the commit was in
+//!   flight staged and dirty.
+//! - Pointing a form at a different entity — or at no entity — discards text
+//!   typed into the previous one.
 //! - Leaving edit mode discards staged text.
 //!
 //! # Reactivity

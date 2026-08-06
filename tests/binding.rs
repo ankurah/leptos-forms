@@ -7,11 +7,14 @@
 //! can declare — a text CRDT, an optional last-writer-wins register, a required
 //! one — with the field's closures written identically for all three.
 //!
-//! It also compiles the README's example, so the documented usage cannot drift
-//! away from the API.
+//! It also compiles a transcription of the README's example, so the API the
+//! documented usage rests on cannot change without a failure here. The two
+//! copies are kept in step by hand — nothing includes one in the other, and the
+//! `#[component]` wrapper the README shows is not compiled anywhere.
 //!
-//! Not tested here: a save reaching storage. That needs a node, a storage
-//! engine and a Leptos reactive owner; see the README's rough edges.
+//! Not tested here: a save reaching storage. That needs a node, a storage engine
+//! and a Leptos reactive owner, and so does anything that would drive
+//! `StagedForm`'s signals; see the README's rough edges.
 
 use ankurah::{Context, Model};
 use ankurah_leptos_forms::{
