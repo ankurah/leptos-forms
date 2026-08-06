@@ -60,6 +60,21 @@ impl FormState {
     /// differs from the entity. This is exactly what a save writes.
     pub fn pending(&self, key: FieldKey, live: &str) -> Option<&str> { self.overlay.staged(key).filter(|typed| *typed != live) }
 
+    /// Everything a save would write, in the order the fields were declared.
+    ///
+    /// This is the whole selection a save makes, settled in one pass over the
+    /// declared fields and their live values, so the dirty set cannot shift
+    /// underneath the transaction that applies it — and so the list of what was
+    /// written survives the commit, for [`saved`](Self::saved) to acknowledge.
+    ///
+    /// The caller passes every declared field's live value, in declaration
+    /// order, and gets back the subset to write in that same order: the order a
+    /// form was declared in is the order its properties are written in, which is
+    /// the only ordering a consumer can reason about.
+    pub fn pending_writes(&self, live: &[(FieldKey, String)]) -> Vec<(FieldKey, String)> {
+        live.iter().filter_map(|(key, value)| self.pending(key, value).map(|typed| (*key, typed.to_owned()))).collect()
+    }
+
     // -- what the user does ----------------------------------------------------
 
     /// Ask to edit. Returns whether the form actually entered edit mode.
@@ -152,18 +167,30 @@ impl FormState {
         true
     }
 
-    /// The save landed: the entity now holds what the user typed, so the staged
-    /// text has nothing left to say, and a read-write form goes back to display.
+    /// The save landed: acknowledge the text it committed, and nothing else.
     ///
-    /// The overlay is cleared here rather than left for `reconcile`, because a
-    /// save that wrote every dirty field has already made every entry redundant,
-    /// and waiting for the commit to echo back would leave the form briefly
-    /// showing itself as dirty.
-    pub fn saved(&mut self) {
+    /// `committed` is the snapshot the transaction carried, and `entity` is what
+    /// it was written to. Both are needed because the form does not stand still
+    /// while a commit is in flight: the controls stay live, so the user can type
+    /// past the snapshot, and the entity signal can move on to something else.
+    /// An entry is retired only when its text is still exactly what was written,
+    /// on the entity it was written to. Everything newer stays staged and stays
+    /// dirty, and the next save carries it.
+    ///
+    /// Retiring here rather than leaving it to `reconcile` is what keeps the
+    /// form from showing itself dirty for the moment between the commit landing
+    /// and the entity echoing it back.
+    ///
+    /// A read-write form goes back to display only if nothing survived. Text the
+    /// user typed during the save is an edit still in progress, and dropping out
+    /// of edit mode would discard it.
+    pub fn saved(&mut self, entity: EntityId, committed: &[(FieldKey, String)]) {
         self.saving = false;
         self.error = None;
-        self.overlay.clear();
-        self.mode.stop();
+        self.overlay.acknowledge(entity, committed);
+        if self.overlay.is_empty() {
+            self.mode.stop();
+        }
     }
 
     /// The save failed. Staged text is kept, so the user can fix and retry.
@@ -317,13 +344,25 @@ mod tests {
         assert!(state.error().is_none());
     }
 
-    #[test]
-    fn a_landed_save_clears_the_staged_text_and_returns_to_display() {
+    /// A form editing `entity`, with `topic` staged as "hashing" over an entity
+    /// that still reads "sorting", and its save under way. What the transaction
+    /// carries is returned alongside, to hand back to `saved`.
+    fn saving_form(entity: EntityId) -> (FormState, Vec<(FieldKey, String)>) {
         let mut state = editing_form();
+        state.rebase(entity);
         state.stage("topic", "hashing", "sorting");
         state.begin_save();
+        let committed = state.pending_writes(&live(&[("topic", "sorting")]));
+        assert_eq!(committed, vec![("topic", "hashing".to_owned())]);
+        (state, committed)
+    }
 
-        state.saved();
+    #[test]
+    fn a_landed_save_clears_the_staged_text_and_returns_to_display() {
+        let entity = EntityId::new();
+        let (mut state, committed) = saving_form(entity);
+
+        state.saved(entity, &committed);
 
         assert!(!state.saving());
         assert!(!state.editing());
@@ -335,14 +374,61 @@ mod tests {
 
     #[test]
     fn a_landed_save_leaves_an_always_editing_form_editing() {
+        let entity = EntityId::new();
         let mut state = FormState::new(FormMode::Write);
+        state.rebase(entity);
         state.stage("topic", "hashing", "sorting");
         state.begin_save();
 
-        state.saved();
+        state.saved(entity, &[("topic", "hashing".to_owned())]);
 
         assert!(state.editing());
         assert!(!state.is_dirty("topic", "sorting"));
+    }
+
+    #[test]
+    fn text_typed_while_the_commit_was_in_flight_survives_it() {
+        // The controls stay live during a save, so this is the ordinary case of
+        // a user who keeps typing. The commit carried "hashing"; the field now
+        // holds "collation", which no transaction has ever written.
+        let entity = EntityId::new();
+        let (mut state, committed) = saving_form(entity);
+        state.stage("topic", "collation", "sorting");
+
+        state.saved(entity, &committed);
+
+        assert_eq!(state.displayed("topic", "sorting"), "collation");
+        assert_eq!(state.pending("topic", "sorting"), Some("collation"), "the next save carries it");
+        assert!(state.editing(), "the edit is still in progress, and leaving edit mode would discard it");
+    }
+
+    #[test]
+    fn a_save_that_landed_on_the_entity_the_form_left_retires_nothing() {
+        let (first, second) = (EntityId::new(), EntityId::new());
+        let (mut state, committed) = saving_form(first);
+        state.rebase(second);
+        state.stage("topic", "collation", "sorting");
+
+        state.saved(first, &committed);
+
+        assert_eq!(state.pending("topic", "sorting"), Some("collation"), "typed into the second entity, and never written");
+        assert!(state.editing());
+    }
+
+    #[test]
+    fn a_save_with_nothing_to_write_still_finishes_the_form() {
+        // `save()` succeeds without opening a transaction when no field differs,
+        // and hands back an empty snapshot. There is nothing to retire, and
+        // nothing left staged, so the form goes back to display.
+        let entity = EntityId::new();
+        let mut state = editing_form();
+        state.rebase(entity);
+        state.begin_save();
+
+        state.saved(entity, &[]);
+
+        assert!(!state.saving());
+        assert!(!state.editing());
     }
 
     #[test]

@@ -7,6 +7,7 @@
 //! scope is running, so a field that reads its property in a view re-renders on
 //! remote updates by itself.
 
+use ankurah::proto::EntityId;
 use ankurah::{Context, View};
 use leptos::prelude::*;
 
@@ -22,6 +23,18 @@ struct Binding<M: FormModel> {
     view: Signal<Option<M::View>>,
     fields: Vec<TextField<M>>,
     trigger: EditTrigger,
+}
+
+/// What a save put on the wire, carried from before the transaction opened to
+/// after the commit lands.
+///
+/// The user keeps typing while a commit is in flight — the controls stay live —
+/// and may point the form at something else entirely, so the state the save
+/// finds when it returns is not the state it left. This is what it wrote, to
+/// know what it is entitled to retire.
+struct Committed {
+    entity: EntityId,
+    fields: Vec<(FieldKey, String)>,
 }
 
 /// A form over one ankurah entity, staging edits until the user saves.
@@ -274,17 +287,29 @@ impl<M: FormModel> StagedForm<M> {
     /// transaction, so a form does not clobber a property some other writer
     /// changed while it was open.
     ///
+    /// The controls stay live throughout: the user can keep typing into a field
+    /// whose old text is mid-commit, and can point the form at another entity.
+    /// Nothing typed that way is lost — the completion retires only the entries
+    /// whose text is still exactly what the transaction carried, on the entity
+    /// it carried them to.
+    ///
     /// Awaitable, so a caller can act on the result — navigate away, close a
     /// dialog. [`submit`](Self::submit) is the fire-and-forget version.
     pub async fn save(self) -> Result<(), SaveError> {
-        if !self.state.try_update(FormState::begin_save).unwrap_or(false) {
+        match self.state.try_update(FormState::begin_save) {
+            Some(true) => {}
             // Deliberately not recorded on the form: the save already running
             // owns the error slot, and this call changed nothing.
-            return Err(SaveError::plain(SaveErrorKind::Busy, "a save is already in flight"));
+            Some(false) => return Err(SaveError::plain(SaveErrorKind::Busy, "a save is already in flight")),
+            // A disposed form is not a busy one. The message says which of the
+            // two happened; the kind cannot, because naming it would mean a new
+            // `SaveErrorKind` variant, and that is a change to a public
+            // non-exhaustive enum for a case no caller can act on.
+            None => return Err(SaveError::plain(SaveErrorKind::Busy, "this form has been disposed, so its state cannot be read")),
         }
         match self.write().await {
-            Ok(()) => {
-                self.state.update(FormState::saved);
+            Ok(committed) => {
+                self.state.update(|s| s.saved(committed.entity, &committed.fields));
                 Ok(())
             }
             Err(error) => {
@@ -304,35 +329,43 @@ impl<M: FormModel> StagedForm<M> {
     }
 
     /// The transaction itself, with no form-state bookkeeping around it.
-    async fn write(self) -> Result<(), SaveError> {
+    ///
+    /// Hands back what it wrote, and to which entity, so the completion can
+    /// acknowledge exactly that and leave anything the user typed meanwhile
+    /// alone.
+    async fn write(self) -> Result<Committed, SaveError> {
         let (ctx, entity, fields) = self.binding.with_value(|b| (b.ctx.clone(), b.view, b.fields.clone()));
         let Some(view) = entity.get_untracked() else {
             return Err(SaveError::plain(SaveErrorKind::NoEntity, "this form is not bound to an entity"));
         };
+        let target = view.id();
 
         // Settle what to write before opening the transaction. Reading the
         // staged text and the live values together, once, means the dirty set
         // cannot shift underneath the loop that applies it.
-        let pending: Vec<(TextField<M>, String)> = self.state.with_untracked(|s| {
-            fields.iter().filter_map(|f| s.pending(f.key(), &f.live(&view)).map(|text| (f.clone(), text.to_owned()))).collect()
-        });
-        if pending.is_empty() {
+        let live: Vec<(FieldKey, String)> = fields.iter().map(|f| (f.key(), f.live(&view))).collect();
+        let written = self.state.with_untracked(|s| s.pending_writes(&live));
+        if written.is_empty() {
             // Nothing differs from the entity, so there is nothing to commit.
             // The caller still gets a success, and the form still tidies up.
-            return Ok(());
+            return Ok(Committed { entity: target, fields: written });
         }
 
         let trx = ctx.begin();
         {
             let mutable = trx.edit::<M>(view.entity()).map_err(|e| SaveError::from_source(SaveErrorKind::AccessDenied, e))?;
-            for (field, text) in &pending {
-                field.apply(&*mutable, text).map_err(|e| SaveError::from_source(SaveErrorKind::Write, e).on_field(field.key()))?;
+            for (key, text) in &written {
+                // Every key here came from the declared list, and `new` refused
+                // to build a form whose list repeats one, so exactly one field
+                // answers to it.
+                let field = fields.iter().find(|f| f.key() == *key).expect("a pending write names a declared field");
+                field.apply(&*mutable, text).map_err(|e| SaveError::from_source(SaveErrorKind::Write, e).on_field(key))?;
             }
             // `mutable` borrows the transaction; it has to go out of scope
             // before the commit below, which consumes it.
         }
         trx.commit().await.map_err(|e| SaveError::from_source(SaveErrorKind::Commit, e))?;
-        Ok(())
+        Ok(Committed { entity: target, fields: written })
     }
 
     /// Record what the user typed into a field.

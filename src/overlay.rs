@@ -98,6 +98,28 @@ impl Overlay {
         self.staged.len() != before
     }
 
+    /// Retire the entries a commit has made redundant.
+    ///
+    /// A save carries a snapshot of the staged text taken before its transaction
+    /// opened, and the user goes on typing while it is in flight. So an entry is
+    /// retired only when the text it still holds is exactly what was written,
+    /// and only when the snapshot went to the entity this overlay is pointed at
+    /// — anything typed since the snapshot, and everything on an entity the form
+    /// has moved off, stays. Returns whether anything was retired.
+    ///
+    /// A key missing from `committed` never matches, which is what separates
+    /// this from [`reconcile`](Overlay::reconcile): reconcile reads the entity,
+    /// where an absent field genuinely holds empty text, and this reads a list
+    /// of writes, where an absent field was simply not written.
+    pub fn acknowledge(&mut self, entity: EntityId, committed: &[(FieldKey, String)]) -> bool {
+        if self.entity != Some(entity) {
+            return false;
+        }
+        let before = self.staged.len();
+        self.staged.retain(|key, typed| !committed.iter().any(|(written, text)| written == key && text.as_str() == typed.as_str()));
+        self.staged.len() != before
+    }
+
     /// Point the overlay at an entity, discarding text typed into a different one.
     ///
     /// Returns whether the overlay moved to a different entity — not whether
@@ -262,6 +284,48 @@ mod tests {
 
         assert!(!overlay.rebase(entity));
         assert_eq!(overlay.staged("name"), Some("Grace"));
+    }
+
+    #[test]
+    fn acknowledging_a_commit_retires_only_the_text_it_carried() {
+        let entity = EntityId::new();
+        let mut overlay = Overlay::new();
+        overlay.rebase(entity);
+        overlay.stage("name", "Grace", "Ada");
+        overlay.stage("topic", "hashing", "sorting");
+        // The snapshot the transaction carried, taken before it opened. The user
+        // typed on into `topic` while it was in flight.
+        let committed = [("name", "Grace".to_owned()), ("topic", "hashing".to_owned())];
+        overlay.stage("topic", "collation", "sorting");
+
+        assert!(overlay.acknowledge(entity, &committed));
+        assert_eq!(overlay.staged("name"), None, "the entity holds it now");
+        assert_eq!(overlay.staged("topic"), Some("collation"), "newer than anything committed");
+    }
+
+    #[test]
+    fn a_commit_to_another_entity_retires_nothing() {
+        let (first, second) = (EntityId::new(), EntityId::new());
+        let mut overlay = Overlay::new();
+        overlay.rebase(second);
+        overlay.stage("name", "Grace", "Ada");
+
+        assert!(!overlay.acknowledge(first, &[("name", "Grace".to_owned())]));
+        assert_eq!(overlay.staged("name"), Some("Grace"), "typed into the entity the form is on now");
+    }
+
+    #[test]
+    fn a_field_absent_from_the_commit_is_not_an_empty_one() {
+        // The gap `reconcile` would fall into: it reads the entity, where an
+        // absent field holds empty text, so an entry staged as "" would match.
+        // A commit list is not the entity — an absent field was not written.
+        let entity = EntityId::new();
+        let mut overlay = Overlay::new();
+        overlay.rebase(entity);
+        overlay.stage("topic", "", "sorting");
+
+        assert!(!overlay.acknowledge(entity, &[("name", "Grace".to_owned())]));
+        assert_eq!(overlay.staged("topic"), Some(""));
     }
 
     #[test]

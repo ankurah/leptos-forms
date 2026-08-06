@@ -14,7 +14,9 @@
 //! engine and a Leptos reactive owner; see the README's rough edges.
 
 use ankurah::{Context, Model};
-use ankurah_leptos_forms::{CancelButton, FieldText, SaveButton, StagedForm, TextField, TextInput, TextProperty};
+use ankurah_leptos_forms::{
+    CancelButton, FieldKey, FieldText, FormMode, FormState, SaveButton, StagedForm, TextField, TextInput, TextProperty,
+};
 use leptos::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -56,12 +58,20 @@ fn a_field_binds_the_same_way_to_a_text_crdt_and_to_either_register() {
 }
 
 #[test]
-fn the_declared_order_is_the_order_a_save_would_write_in() {
-    // A form writes its fields in the order they were declared, so the list a
-    // caller wrote down is the list that reaches the transaction.
-    let fields = room_fields();
-    assert_eq!(fields.first().map(TextField::key), Some("name"));
-    assert_eq!(fields.last().map(TextField::key), Some("slug"));
+fn a_save_writes_the_dirty_fields_in_the_order_they_were_declared() {
+    // `pending_writes` is the whole selection a save makes: it is handed every
+    // declared field's live value in declaration order, and answers with the
+    // subset to write, in that order. Staging in a different order than the
+    // fields were declared must not reorder the writes, and a field nobody typed
+    // into must not appear at all.
+    let live: Vec<(FieldKey, String)> = room_fields().iter().map(|field| (field.key(), String::new())).collect();
+
+    let mut state = FormState::new(FormMode::Write);
+    state.stage("slug", "rooms-general", "");
+    state.stage("name", "General", "");
+
+    let written = state.pending_writes(&live);
+    assert_eq!(written, vec![("name", "General".to_owned()), ("slug", "rooms-general".to_owned())]);
 }
 
 /// The README's example, compiled.
