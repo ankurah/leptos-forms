@@ -23,6 +23,12 @@ pub type FieldKey = &'static str;
 /// remote writer typed the same text — [`reconcile`](Overlay::reconcile) drops
 /// the entry and that field goes back to displaying the entity live. Fields the
 /// user never touched have no entry at all, so they always display live.
+///
+/// Exported for inspection and testing, not as a base for a hand-built form
+/// handle: the save-completion rules (snapshot acknowledgment, the unbind that
+/// makes a returning entity count as a move) are crate-internal, and a handle
+/// assembled from the public half alone would reproduce the defects those
+/// rules exist to close.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Overlay {
     /// The entity the staged text was typed into. Keystrokes meant for one
@@ -108,6 +114,16 @@ impl Overlay {
     /// change here need not be visible yet: an entry holding what the entity
     /// still says displays and reads clean exactly as no entry would, until the
     /// commit lands and moves the live value out from under it.
+    ///
+    /// If the commit FAILS, the entity is left exactly as it was, and an entry
+    /// recorded here that matches the live value must not survive that. Nothing
+    /// distinguishes it any more from text the user typed and the entity already
+    /// agrees with: it displays live and reads clean, and it would go on to win
+    /// over the next writer who changes that field — hiding the new value and
+    /// handing the next save text the user never meant to put there. So the
+    /// failure completion carries the entity's live text and reconciles, which
+    /// drops exactly these entries. Nothing recorded through this call outlives
+    /// a save that turned out to write nothing.
     pub(crate) fn stage_during_commit(&mut self, key: FieldKey, typed: impl Into<String>) -> bool { self.record(key, typed.into()) }
 
     /// Put `typed` under `key`, answering whether that changed anything. Staging

@@ -158,10 +158,14 @@ impl<M: FormModel> StagedForm<M> {
     /// One tick of stale display is left to it deliberately. Between the signal
     /// moving and this running, `displayed` and `is_dirty` still answer from the
     /// previous entity's staged text laid over the new entity's live values, so
-    /// a field can show the old text for that tick. It is view-only — nothing
-    /// can be written in that window, because a save synchronizes first — and it
-    /// heals on the rebase below. Synchronizing from the display paths instead
-    /// would mean a render mutating the state it renders from.
+    /// a field can show the old text for that tick. Nothing can be WRITTEN in
+    /// that window, because a save synchronizes first — though one read path
+    /// does gate a control: `has_dirty` can report dirty from the stale mix
+    /// and briefly enable the save button, and a click landing there runs a
+    /// save that synchronizes, selects nothing, and (on a read-write form)
+    /// ends the edit. The window can cost that one no-op action, never a
+    /// write. It heals on the rebase below. Synchronizing from the display
+    /// paths instead would mean a render mutating the state it renders from.
     fn follow_entity(&self) {
         let form = *self;
         Effect::new(move |_| {
@@ -190,7 +194,7 @@ impl<M: FormModel> StagedForm<M> {
                 return;
             };
             let id = view.id();
-            let live = form.binding.with_value(|b| b.fields.iter().map(|f| (f.key(), f.live(&view))).collect::<Vec<_>>());
+            let live = form.live_fields(&view);
 
             // Decide and apply without notifying, then notify once if anything
             // actually moved. A remote change that touches no staged field must
@@ -272,6 +276,17 @@ impl<M: FormModel> StagedForm<M> {
             .unwrap_or_else(|| panic!("this form has no field named `{key}` — add it to the list passed to StagedForm::new"))
     }
 
+    /// Every bound field's live text, in the order the fields were declared —
+    /// the shape every rule in `state.rs` that has to see the whole entity takes.
+    ///
+    /// Whether this subscribes anything is the caller's business, not this
+    /// function's: reading a property registers the entity with whatever Leptos
+    /// scope is running, so the effect that calls this is subscribed by doing so,
+    /// and the save path, which runs without an owner, is not.
+    fn live_fields(&self, view: &M::View) -> Vec<(FieldKey, String)> {
+        self.binding.with_value(|b| b.fields.iter().map(|f| (f.key(), f.live(view))).collect())
+    }
+
     /// What the entity currently says this field holds.
     ///
     /// Registers the entity as a dependency of the running Leptos scope, so a
@@ -316,7 +331,7 @@ impl<M: FormModel> StagedForm<M> {
     /// Whether any field would be written by a save.
     pub fn has_dirty(&self) -> bool {
         let Some(view) = self.entity().get() else { return false };
-        let live = self.binding.with_value(|b| b.fields.iter().map(|f| (f.key(), f.live(&view))).collect::<Vec<_>>());
+        let live = self.live_fields(&view);
         self.state.with(|s| live.iter().any(|(key, value)| s.is_dirty(key, value)))
     }
 
@@ -443,13 +458,26 @@ impl<M: FormModel> StagedForm<M> {
             // non-exhaustive enum for a case no caller can act on.
             None => return Err(SaveError::plain(SaveErrorKind::Busy, "this form has been disposed, so its state cannot be read")),
         }
+        // A completion is an action like any other, so it reads the signal
+        // itself before it applies anything. Its three decisions — retire this
+        // snapshot, end this edit, show this failure — all ask whether the form
+        // is still on the entity the save was for, and asking that of a binding
+        // the effect has not caught up with answers about where the form was, a
+        // tick ago. The save task and the queued effect both become runnable
+        // when the commit resolves, and the save task can win.
         match self.write(view).await {
             Ok(committed) => {
+                self.synchronize_binding();
                 self.state.update(|s| s.saved(committed.entity, &committed.fields));
                 Ok(())
             }
             Err(error) => {
-                self.state.update(|s| s.failed(target, error.clone()));
+                // A failure carries the entity's live text as well, because it
+                // leaves that entity untouched and tells nobody: an entry staged
+                // during the commit, holding the value the commit was going to
+                // overwrite, has to be dropped now that nothing overwrote it.
+                let live = self.synchronize_binding().as_ref().map(|view| self.live_fields(view)).unwrap_or_default();
+                self.state.update(|s| s.failed(target, error.clone(), &live));
                 Err(error)
             }
         }
@@ -458,7 +486,16 @@ impl<M: FormModel> StagedForm<M> {
     /// Save without waiting for the result. The form's own state carries the
     /// outcome: [`saving`](Self::saving) while it runs, [`error`](Self::error)
     /// if it fails.
+    ///
+    /// The binding is synchronized HERE, in the caller's own frame, before the
+    /// future is spawned. An async fn's body first runs at its first poll — a
+    /// microtask later, after queued effects have had their turn — so without
+    /// this read, "the entity is fixed when the call is made" would be true of
+    /// the first poll, not the call. `save` synchronizes again at its top,
+    /// which is a no-op after this and keeps `save` correct for callers who
+    /// await it directly.
     pub fn submit(self) {
+        self.synchronize_binding();
         leptos::task::spawn_local(async move {
             let _ = self.save().await;
         });
@@ -485,7 +522,7 @@ impl<M: FormModel> StagedForm<M> {
         // Settle what to write before opening the transaction. Reading the
         // staged text and the live values together, once, means the dirty set
         // cannot shift underneath the loop that applies it.
-        let live: Vec<(FieldKey, String)> = fields.iter().map(|f| (f.key(), f.live(&view))).collect();
+        let live = self.live_fields(&view);
         let written = self.state.with_untracked(|s| s.pending_writes(&live));
         if written.is_empty() {
             // Nothing differs from the entity, so there is nothing to commit.

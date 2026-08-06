@@ -16,6 +16,13 @@ use crate::overlay::{FieldKey, Overlay};
 /// The three move together, which is why they live in one type. Leaving edit
 /// mode discards staged text; typing dismisses a stale error; pointing the form
 /// at a different entity discards both.
+///
+/// Exported for inspection and testing, not as a base for a hand-built form
+/// handle: the save-completion rules and the unbind path are crate-internal,
+/// and a handle assembled from the public half alone cannot express "the
+/// entity signal emptied" — it would reproduce the same-entity-returning
+/// defect the internal path exists to close. Write controls against
+/// `StagedForm`.
 #[derive(Debug, Clone, Default)]
 pub struct FormState {
     overlay: Overlay,
@@ -240,8 +247,20 @@ impl FormState {
     /// cleared the complaints that belonged to it. Attached anyway, it would
     /// blame the entity that replaced it for a save that never touched it, and
     /// sit there until the form moved again.
-    pub fn failed(&mut self, target: Option<EntityId>, error: SaveError) {
+    ///
+    /// `live` is every bound field's text as the entity reads it now, and the
+    /// failure reconciles against it — the same drop a change to the entity
+    /// triggers. It has to, because a failed commit leaves the entity exactly as
+    /// it was and notifies nobody: an entry staged while the commit was in
+    /// flight, holding the value that commit was going to overwrite, would
+    /// otherwise survive the save holding text the entity already agrees with.
+    /// It shows nothing, reads clean, and then wins over the next writer to
+    /// change that field — hiding the new value and handing the following save
+    /// text the user never meant to put there. Reconciling here drops it, and
+    /// what the user typed is not lost by the drop: the field already holds it.
+    pub fn failed(&mut self, target: Option<EntityId>, error: SaveError, live: &[(FieldKey, String)]) {
         self.saving = false;
+        self.reconcile(live);
         if self.overlay.entity() == target {
             self.error = Some(error);
         }
@@ -337,7 +356,7 @@ mod tests {
     fn leaving_edit_mode_discards_what_was_typed() {
         let mut state = editing_form();
         state.stage("topic", "hashing", "sorting");
-        state.failed(None, a_failure());
+        state.failed(None, a_failure(), &live(&[("topic", "sorting")]));
 
         assert!(state.stop_editing());
         assert!(!state.editing());
@@ -383,7 +402,7 @@ mod tests {
     fn a_keystroke_that_only_dismisses_the_error_still_counts_as_a_change() {
         let mut state = editing_form();
         state.stage("topic", "hashing", "sorting");
-        state.failed(None, a_failure());
+        state.failed(None, a_failure(), &live(&[("topic", "sorting")]));
 
         assert!(state.stage("topic", "hashing", "sorting"), "the complaint came off the screen");
         assert!(state.error().is_none());
@@ -400,7 +419,7 @@ mod tests {
     #[test]
     fn typing_dismisses_the_previous_failure() {
         let mut state = editing_form();
-        state.failed(None, a_failure());
+        state.failed(None, a_failure(), &live(&[("topic", "sorting")]));
         assert!(state.error().is_some());
 
         state.stage("topic", "hashing", "sorting");
@@ -410,7 +429,7 @@ mod tests {
     #[test]
     fn a_failure_names_the_field_it_belongs_to() {
         let mut state = FormState::new(FormMode::ReadWrite);
-        state.failed(None, SaveError::plain(SaveErrorKind::Write, "bad value").on_field("topic"));
+        state.failed(None, SaveError::plain(SaveErrorKind::Write, "bad value").on_field("topic"), &live(&[("topic", "sorting")]));
 
         assert!(state.field_failed("topic"));
         assert!(!state.field_failed("name"));
@@ -419,7 +438,7 @@ mod tests {
     #[test]
     fn a_commit_failure_belongs_to_no_field() {
         let mut state = FormState::new(FormMode::ReadWrite);
-        state.failed(None, a_failure());
+        state.failed(None, a_failure(), &live(&[("topic", "sorting")]));
 
         assert!(!state.field_failed("topic"));
         assert!(state.error().is_some(), "but the form still reports it");
@@ -436,7 +455,7 @@ mod tests {
     #[test]
     fn beginning_a_save_dismisses_the_previous_failure() {
         let mut state = FormState::new(FormMode::ReadWrite);
-        state.failed(None, a_failure());
+        state.failed(None, a_failure(), &live(&[("topic", "sorting")]));
         state.begin_save();
         assert!(state.error().is_none());
     }
@@ -648,6 +667,12 @@ mod tests {
         // to mean "the save is done, go back to display". It is not this save's
         // to say: it never touched the second entity, and the user is mid-gesture
         // on it. Emptiness only ends the edit on the entity that was written.
+        //
+        // The rebase below is the one the completion performs from its own
+        // reading of the signal. Left to the effect, it would still be queued
+        // when the save task resumed, the recorded entity would still read as
+        // the first, and this gate — which compares against exactly that — would
+        // pass on a match that was a tick out of date.
         let (first, second) = (EntityId::new(), EntityId::new());
         let (mut state, committed) = saving_form(first);
         state.rebase(second);
@@ -658,6 +683,24 @@ mod tests {
         assert_eq!(state.pending("topic", "sorting"), None, "and the second entity's overlay is untouched");
         assert!(state.error().is_none());
         assert!(!state.saving(), "the save is over either way");
+    }
+
+    #[test]
+    fn a_failure_from_a_save_on_the_entity_the_signal_moved_off_is_dropped() {
+        // The failed twin of the sequence above, and the same rebase: the signal
+        // goes straight from the first entity to the second while the commit is
+        // in flight, with no empty in between, and the completion reads that
+        // before it decides anything. The complaint describes a save on an
+        // entity that is no longer on screen.
+        let (first, second) = (EntityId::new(), EntityId::new());
+        let (mut state, _committed) = saving_form(first);
+        state.rebase(second);
+
+        state.failed(Some(first), a_failure(), &live(&[("topic", "general")]));
+
+        assert!(state.error().is_none(), "the second entity is not to blame for the first entity's save");
+        assert!(state.editing(), "and the user's edit gesture on it is untouched");
+        assert!(!state.saving());
     }
 
     #[test]
@@ -677,7 +720,7 @@ mod tests {
 
         state.unbind();
         state.rebase(second);
-        state.failed(Some(first), a_failure());
+        state.failed(Some(first), a_failure(), &live(&[("topic", "general")]));
 
         assert!(state.error().is_none(), "the complaint belongs to the entity the form left");
         assert!(!state.saving(), "the save is over, dropped complaint or not");
@@ -707,12 +750,38 @@ mod tests {
         state.stage("topic", "hashing", "sorting");
         state.begin_save();
 
-        state.failed(Some(entity), a_failure());
+        state.failed(Some(entity), a_failure(), &live(&[("topic", "sorting")]));
 
         assert!(!state.saving());
         assert!(state.editing(), "the user is still mid-edit");
         assert_eq!(state.pending("topic", "sorting"), Some("hashing"));
         assert_eq!(state.error().map(SaveError::message), Some("peer rejected transaction"));
+    }
+
+    #[test]
+    fn a_failed_save_drops_text_the_entity_already_holds() {
+        // The entity reads "sorting"; the user stages "hashing" and saves; while
+        // the commit is in flight they type "sorting" back, which is kept
+        // because the commit was about to overwrite it. Then the commit FAILS:
+        // the entity still reads "sorting", so the user has what they asked for
+        // and the entry has nothing left to say. Kept, it would be
+        // indistinguishable from ordinary agreement — invisible and clean — and
+        // it would then win over the next writer to change the field. The
+        // failure carries the entity's live text so it can drop it here.
+        let entity = EntityId::new();
+        let (mut state, _committed) = saving_form(entity);
+        state.stage("topic", "sorting", "sorting");
+
+        state.failed(Some(entity), a_failure(), &live(&[("topic", "sorting")]));
+
+        assert!(state.error().is_some(), "the failure is still reported");
+        assert_eq!(state.pending("topic", "sorting"), None, "nothing left to write");
+
+        // And the field follows the entity again, so a remote writer's value
+        // shows through instead of losing to text nobody can see.
+        assert_eq!(state.displayed("topic", "collation"), "collation");
+        assert!(!state.is_dirty("topic", "collation"));
+        assert_eq!(state.pending("topic", "collation"), None, "and no later save carries the abandoned text");
     }
 
     #[test]
@@ -745,7 +814,7 @@ mod tests {
         let mut state = editing_form();
         state.rebase(first);
         state.stage("topic", "hashing", "sorting");
-        state.failed(Some(first), a_failure());
+        state.failed(Some(first), a_failure(), &live(&[("topic", "sorting")]));
 
         assert!(state.rebase(second));
         assert_eq!(state.displayed("topic", "sorting"), "sorting");
@@ -758,7 +827,7 @@ mod tests {
         let mut state = editing_form();
         state.rebase(entity);
         state.stage("topic", "hashing", "sorting");
-        state.failed(Some(entity), a_failure());
+        state.failed(Some(entity), a_failure(), &live(&[("topic", "sorting")]));
 
         assert!(state.unbind());
         assert_eq!(state.displayed("topic", "sorting"), "sorting");
@@ -779,7 +848,7 @@ mod tests {
         // then caught up with: the overlay is empty, and the complaint is still
         // about the entity the form is now leaving.
         let mut state = FormState::new(FormMode::Write);
-        state.failed(None, a_failure());
+        state.failed(None, a_failure(), &live(&[("topic", "sorting")]));
 
         assert!(state.rebase(EntityId::new()), "the form moved, empty overlay or not");
         assert!(state.error().is_none());
@@ -791,7 +860,7 @@ mod tests {
         let mut state = editing_form();
         state.rebase(entity);
         state.stage("topic", "hashing", "sorting");
-        state.failed(Some(entity), a_failure());
+        state.failed(Some(entity), a_failure(), &live(&[("topic", "sorting")]));
 
         assert!(!state.rebase(entity));
         assert_eq!(state.pending("topic", "sorting"), Some("hashing"));
