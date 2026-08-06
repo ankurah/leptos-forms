@@ -212,11 +212,20 @@ impl FormState {
     /// A read-write form goes back to display only if nothing survived. Text the
     /// user typed during the save is an edit still in progress, and dropping out
     /// of edit mode would discard it.
+    ///
+    /// And only if the form is still on the entity that was written. A commit
+    /// that comes back after the form has moved has no say in an edit gesture
+    /// the user is in the middle of somewhere else: the overlay it would find
+    /// empty belongs to the entity that replaced its own, and ending the edit
+    /// there would close a form the save never touched. The other two things a
+    /// completion does are gated the same way: the retirement above leaves an
+    /// entity it was not written to alone, and [`failed`](Self::failed) attaches
+    /// nothing to a binding its save does not belong to.
     pub fn saved(&mut self, entity: EntityId, committed: &[(FieldKey, String)]) {
         self.saving = false;
         self.error = None;
         self.overlay.acknowledge(entity, committed);
-        if self.overlay.is_empty() {
+        if self.overlay.entity() == Some(entity) && self.overlay.is_empty() {
             self.mode.stop();
         }
     }
@@ -629,6 +638,26 @@ mod tests {
 
         assert_eq!(state.pending("topic", "general"), Some("hashing"), "typed into the second entity, and never written");
         assert!(state.editing(), "the edit on the second entity is still in progress");
+    }
+
+    #[test]
+    fn a_landed_save_on_a_departed_entity_does_not_end_the_edit_on_the_next_one() {
+        // The host moves the signal to the second entity while the first
+        // entity's commit is in flight, and the user has not typed there yet —
+        // so the overlay the completion finds is empty, and emptiness alone used
+        // to mean "the save is done, go back to display". It is not this save's
+        // to say: it never touched the second entity, and the user is mid-gesture
+        // on it. Emptiness only ends the edit on the entity that was written.
+        let (first, second) = (EntityId::new(), EntityId::new());
+        let (mut state, committed) = saving_form(first);
+        state.rebase(second);
+
+        state.saved(first, &committed);
+
+        assert!(state.editing(), "the edit on the second entity is the user's, not the save's");
+        assert_eq!(state.pending("topic", "sorting"), None, "and the second entity's overlay is untouched");
+        assert!(state.error().is_none());
+        assert!(!state.saving(), "the save is over either way");
     }
 
     #[test]
