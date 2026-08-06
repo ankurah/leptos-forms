@@ -120,10 +120,14 @@ impl<M: FormModel> StagedForm<M> {
         form
     }
 
-    /// Set what the form lets the user do. Resets any staged text, so call it
-    /// while building the form.
+    /// Set what the form lets the user do. Resets any staged text and any save
+    /// error; keeps the form's entity binding, so a save landing afterwards
+    /// still acknowledges against the right entity. (A whole-state reset here
+    /// once dropped that binding, and a `with_mode` call after the entity had
+    /// been followed left every later save unacknowledged — committed, but
+    /// stuck in edit mode.)
     pub fn with_mode(self, mode: FormMode) -> Self {
-        self.state.set(FormState::new(mode));
+        self.state.update(|state| state.set_mode(mode));
         self
     }
 
@@ -336,6 +340,17 @@ impl<M: FormModel> StagedForm<M> {
     /// the app installed, where `wasm_bindgen_futures::spawn_local` goes around
     /// that executor and exists only on wasm, so a form driven that way stops
     /// compiling for the host target this crate's own tests run on.
+    ///
+    /// That spawner carries NO reactive owner into the future, and the
+    /// ownerless run is chosen, not tolerated: the property reads this future
+    /// makes to settle its write set cannot subscribe anything (ankurah's
+    /// bridge tracks only under an owner), where an owner-carrying spawn from
+    /// inside an `Effect` would register the entity's broadcast as that
+    /// effect's dependency — a subscription created by a background task.
+    /// Reading the form's own stored state from the ownerless future is safe
+    /// because leptos's arena is process-wide under the default feature set;
+    /// a consumer enabling `sandboxed-arenas` changes that contract, and this
+    /// crate does not support it.
     pub async fn save(self) -> Result<(), SaveError> {
         match self.state.try_update(FormState::begin_save) {
             Some(true) => {}

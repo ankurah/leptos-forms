@@ -312,7 +312,7 @@ wiring mistakes, and in a wasm build a panic takes the app down — but a silent
 blank field, or a save writing somewhere nobody asked it to, is worse to find,
 and the alternative needs a logging dependency to say anything at all.
 
-**Nothing tests the signal layer.** The rules underneath are covered — 60 unit
+**Nothing tests the signal layer.** The rules underneath are covered — 63 unit
 tests over the overlay, `FormState`, the mode machine, the error type and the
 property lenses — and the property dispatch is checked against a real derived
 model. The `StagedForm` wrapper around them is not: `stage`, `displayed`,

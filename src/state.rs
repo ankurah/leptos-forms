@@ -28,6 +28,21 @@ impl FormState {
     /// A form in `mode`, holding nothing.
     pub fn new(mode: FormMode) -> Self { Self { overlay: Overlay::new(), mode: ModeState::new(mode), error: None, saving: false } }
 
+    /// Replace the mode, keeping the entity binding.
+    ///
+    /// A whole-state reset here would also forget which entity the overlay
+    /// points at — a fact only the reconcile effect maintains, and a mode
+    /// change does not re-run it — and a form that has forgotten its entity
+    /// can never acknowledge a commit again: a later save would land, retire
+    /// nothing, and leave the form in edit mode. So the keystrokes and the
+    /// error go with the old mode; the binding stays.
+    pub fn set_mode(&mut self, mode: FormMode) {
+        self.overlay.clear();
+        self.mode = ModeState::new(mode);
+        self.error = None;
+        self.saving = false;
+    }
+
     // -- what the form is doing ------------------------------------------------
 
     /// The mode this form was built in.
@@ -382,6 +397,29 @@ mod tests {
         let committed = state.pending_writes(&live(&[("topic", "sorting")]));
         assert_eq!(committed, vec![("topic", "hashing".to_owned())]);
         (state, committed)
+    }
+
+    #[test]
+    fn a_mode_change_does_not_unbind_the_entity() {
+        // What this pins: a whole-state reset in the mode setter used to
+        // forget which entity the overlay pointed at — a fact only the
+        // reconcile effect maintains, and a mode change does not re-run it.
+        // A save landing afterwards then acknowledged nothing: committed,
+        // but stuck in edit mode with its text still reading as pending.
+        let entity = EntityId::new();
+        let mut state = editing_form();
+        state.rebase(entity);
+
+        state.set_mode(FormMode::ReadWrite);
+
+        assert!(state.start_editing(), "the new mode machine starts fresh");
+        state.stage("topic", "hashing", "sorting");
+        state.begin_save();
+        let committed = state.pending_writes(&live(&[("topic", "sorting")]));
+        state.saved(entity, &committed);
+
+        assert!(!state.editing(), "the save acknowledged and the form returned to display");
+        assert_eq!(state.pending("topic", "sorting"), None, "nothing left to write");
     }
 
     #[test]

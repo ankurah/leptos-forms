@@ -147,13 +147,16 @@ impl Overlay {
     /// shown. Forgetting the entity as well as the text is what makes that same
     /// entity coming back count as a move: [`rebase`](Overlay::rebase) compares
     /// ids, so an overlay still remembering the old id would see no move and
-    /// keep whatever it was holding. Returns whether anything was there to
-    /// discard.
+    /// keep whatever it was holding. Returns whether anything OBSERVABLE was
+    /// discarded — keystrokes, not the binding: the forgotten id has no reader
+    /// of its own and shows up later, as the next `rebase` reporting a move,
+    /// so counting it here would wake subscribers for a change nothing they
+    /// can read has undergone.
     pub fn unbind(&mut self) -> bool {
-        let bound = self.entity.take().is_some();
+        self.entity = None;
         let staged = !self.staged.is_empty();
         self.staged.clear();
-        bound || staged
+        staged
     }
 
     /// Discard every keystroke, staying pointed at the same entity.
@@ -343,6 +346,11 @@ mod tests {
         assert_eq!(overlay.entity(), None);
         assert!(overlay.rebase(entity), "the same entity coming back is a move again");
         assert!(!Overlay::new().unbind(), "an overlay that was never bound has nothing to discard");
+
+        let mut clean = Overlay::new();
+        clean.rebase(entity);
+        assert!(!clean.unbind(), "a binding alone is not observable; only discarded keystrokes count");
+        assert_eq!(clean.entity(), None, "the binding is still forgotten");
     }
 
     #[test]
